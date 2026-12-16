@@ -11,6 +11,8 @@ const DEFAULT_SETTINGS = {
   freeMinutes: 15,
   secret_plate: "99999999",
   manager_pin: "1234",
+  unregistered_exit_start_mode: "last_shift_start",
+  unregistered_exit_custom_time: "07:00",
   day_start: "07:00",
   dayStart: "07:00",
   day_end: "19:00",
@@ -33,28 +35,33 @@ const DEFAULT_SETTINGS = {
   report_email: "manager@parking-demo.local",
 };
 
+// הוספת אפס מוביל למספרים חד-ספרתיים
 function pad2(num) {
   return String(num).padStart(2, "0");
 }
 
+// מחזיר מפתח תאריך מקומי בפורמט YYYY-MM-DD
 function getLocalDateKey(dateInput) {
   const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
   const valid = Number.isNaN(d.getTime()) ? new Date() : d;
   return `${valid.getFullYear()}-${pad2(valid.getMonth() + 1)}-${pad2(valid.getDate())}`;
 }
 
+// מחזיר מפתח חודש מקומי בפורמט YYYY-MM
 function getLocalMonthKey(dateInput) {
   const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
   const valid = Number.isNaN(d.getTime()) ? new Date() : d;
   return `${valid.getFullYear()}-${pad2(valid.getMonth() + 1)}`;
 }
 
+// ממיר אובייקט Date לפורמט המתאים לשדה datetime-local
 function toDateTimeLocalValue(dateInput) {
   const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
   const valid = Number.isNaN(d.getTime()) ? new Date() : d;
   return `${valid.getFullYear()}-${pad2(valid.getMonth() + 1)}-${pad2(valid.getDate())}T${pad2(valid.getHours())}:${pad2(valid.getMinutes())}`;
 }
 
+// מנרמל את הגדרות המחירון כדי לתמוך בשמות שדות אחידים
 function normalizePricingSettings(rawSettings) {
   const s = { ...DEFAULT_SETTINGS, ...(rawSettings || {}) };
   const freeMinutes = Math.max(0, Number(s.freeMinutes ?? s.free_minutes ?? 0) || 0);
@@ -104,6 +111,7 @@ function normalizePricingSettings(rawSettings) {
   };
 }
 
+// בונה מצב התחלתי נקי להתקנה חדשה
 function buildSeededInitialState() {
   const now = new Date();
   const todayKey = getLocalDateKey(now);
@@ -112,24 +120,12 @@ function buildSeededInitialState() {
 
   return {
     settings,
-    activeCars: [
-      {
-        id: "seed_car_1",
-        plate: "12345678",
-        entry_time: new Date(now.getTime() - 45 * 60000).toISOString(),
-        status: "parked",
-      },
-      {
-        id: "seed_car_2",
-        plate: "87654321",
-        entry_time: new Date(now.getTime() - 10 * 60000).toISOString(),
-        status: "parked",
-      },
-    ],
+    activeCars: [],
     history: [],
     exceptions: [],
+    shifts: [],
     todayDateKey: todayKey,
-    todayEntries: 2,
+    todayEntries: 0,
     syncStatus: "disconnected",
     lastSyncAt: "",
     lastSyncMessage: "",
@@ -138,6 +134,7 @@ function buildSeededInitialState() {
   };
 }
 
+// טוען מצב שמור מ-localStorage עם הגנה מפני שגיאות JSON
 function loadStateFromStorage() {
   const seed = buildSeededInitialState();
   try {
@@ -156,6 +153,7 @@ function loadStateFromStorage() {
       activeCars: Array.isArray(parsed.activeCars) ? parsed.activeCars : [],
       history: Array.isArray(parsed.history) ? parsed.history : [],
       exceptions: Array.isArray(parsed.exceptions) ? parsed.exceptions : [],
+      shifts: Array.isArray(parsed.shifts) ? parsed.shifts : [],
       todayDateKey: todayKey,
       todayEntries: sameDay ? Math.max(0, Number(parsed.todayEntries) || 0) : 0,
       syncStatus: parsed.syncStatus || "disconnected",
@@ -170,6 +168,7 @@ function loadStateFromStorage() {
   }
 }
 
+// מנרמל מספר רכב (המרת ספרות ערביות/פרסיות והסרת תווים מיוחדים)
 function normalizePlate(raw) {
   return String(raw || "")
     .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
@@ -179,6 +178,7 @@ function normalizePlate(raw) {
     .toUpperCase();
 }
 
+// עיצוב סכום בשקלים
 function formatCurrency(val) {
   const rounded = Math.round((Number(val) || 0) * 100) / 100;
   const formatted = rounded.toLocaleString("he-IL", {
@@ -188,12 +188,14 @@ function formatCurrency(val) {
   return `${formatted} ₪`;
 }
 
+// עיצוב שעה קצרה (HH:MM)
 function formatTimeShort(isoOrDate) {
   const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
   if (Number.isNaN(d.getTime())) return "—";
   return d.toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" });
 }
 
+// עיצוב תאריך ושעה מלא
 function formatDateTimeFull(isoOrDate) {
   const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
   if (Number.isNaN(d.getTime())) return "—";
@@ -203,6 +205,7 @@ function formatDateTimeFull(isoOrDate) {
   })}`;
 }
 
+// עיצוב משך שהייה בדקות לשעות ודקות
 function formatDurationMinutes(minsInput) {
   const mins = Math.max(0, Math.round(Number(minsInput) || 0));
   const hours = Math.floor(mins / 60);
@@ -212,6 +215,7 @@ function formatDurationMinutes(minsInput) {
   return `${hours} שעות ו-${rem} דקות`;
 }
 
+// המרת שעה HH:MM למספר דקות מתחילת היממה
 function parseMinutesOfDay(hhmm, fallbackMinutes) {
   const parts = String(hhmm || "").split(":");
   if (parts.length !== 2) return fallbackMinutes;
@@ -223,6 +227,7 @@ function parseMinutesOfDay(hhmm, fallbackMinutes) {
   return h * 60 + m;
 }
 
+// בדיקה האם דקה מסוימת נופלת בשעות היום או הלילה
 function isDaytimeAtMinute(dateObj, settings) {
   const minOfDay = dateObj.getHours() * 60 + dateObj.getMinutes();
   const dayStart = parseMinutesOfDay(settings.dayStart ?? settings.day_start, 7 * 60);
@@ -235,6 +240,7 @@ function isDaytimeAtMinute(dateObj, settings) {
   return minOfDay >= dayStart || minOfDay < dayEnd;
 }
 
+// חישוב עלות בלוק בודד (60 דקות ראשונות + דקות נוספות + תקרה)
 function scoreBlock(minutesInBlock, period, settings) {
   const norm = normalizePricingSettings(settings);
   const firstHourMinuteRate = period === "day" ? norm.dayFirstHourMinuteRate : norm.nightFirstHourMinuteRate;
@@ -271,6 +277,7 @@ function scoreBlock(minutesInBlock, period, settings) {
   };
 }
 
+// חישוב חיוב חנייה כולל על פני בלוקים של יום ולילה
 function calculateParkingCost(entryIso, exitIso, settingsOverride) {
   const settings = normalizePricingSettings(settingsOverride);
   const start = new Date(entryIso);
@@ -357,10 +364,27 @@ function calculateParkingCost(entryIso, exitIso, settingsOverride) {
   };
 }
 
+// שורת סיכום חריגים אחידה
 function formatExceptionSummaryLine(count, estimatedLoss) {
   const safeCount = Math.max(0, Number(count) || 0);
   const safeLoss = Math.round((Number(estimatedLoss) || 0) * 100) / 100;
   return `${safeCount} רכבים נוכו מהחניון בפתיחת משמרת · הפסד כספי מוערך ${formatCurrency(safeLoss)}`;
+}
+
+// מחשב את יום התצוגה של משמרת: אם פתוחה ועבר היום לפתיחתה, מוצגת ביום שלמחרת; אחרת לפי יום הכניסה
+function getShiftDisplayDateKey(shift, nowDate) {
+  const startDate = new Date(shift.start_time);
+  if (Number.isNaN(startDate.getTime())) return getLocalDateKey(nowDate);
+  const startKey = getLocalDateKey(startDate);
+  if (shift.end_time) {
+    return startKey;
+  }
+  const nowKey = getLocalDateKey(nowDate);
+  if (nowKey > startKey) {
+    const nextDay = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate() + 1);
+    return getLocalDateKey(nextDay);
+  }
+  return startKey;
 }
 
 export default function ParkingApp() {
@@ -375,6 +399,10 @@ export default function ParkingApp() {
   const [plateEntryError, setPlateEntryError] = useState("");
   const [exitLookupInput, setExitLookupInput] = useState("");
   const [exitLookupFeedback, setExitLookupFeedback] = useState("");
+
+  // דוח שעות לעובד (כניסה/יציאה ממשמרת)
+  const [shiftWorkerName, setShiftWorkerName] = useState("");
+  const [shiftError, setShiftError] = useState("");
 
   // חלונית PIN למנהל
   const [pinModalOpen, setPinModalOpen] = useState(false);
@@ -472,11 +500,6 @@ export default function ParkingApp() {
     const password = String(overrideConfig?.sheets_password ?? state.settings.sheets_password ?? "").trim();
 
     if (!url) {
-      setState((prev) => ({
-        ...prev,
-        syncStatus: "disconnected",
-        lastSyncMessage: "לא מוגדר URL של Google Sheets. מצב מקומי (localStorage) פעיל.",
-      }));
       appendSheetsLog("לא מוגדר URL ל-Google Sheets — מצב localStorage פעיל.");
       showToast(fromSave ? "החיבור נכשל — לא הוזנה כתובת URL" : "לא הוזנה כתובת URL ל-Google Sheets", true);
       return false;
@@ -614,6 +637,7 @@ export default function ParkingApp() {
           activeCars: state.activeCars,
           history: state.history,
           exceptions: state.exceptions,
+          shifts: state.shifts,
           todayEntries: state.todayEntries,
         },
       };
@@ -657,15 +681,17 @@ export default function ParkingApp() {
   const handleEntrySubmit = (e) => {
     e.preventDefault();
     setPlateEntryError("");
-    const plate = normalizePlate(plateInput);
+    const rawTrimmed = String(plateInput || "").trim();
+    const plate = normalizePlate(rawTrimmed);
+    const digitsOnly = rawTrimmed.replace(/\D+/g, "");
     const secretPlate = normalizePlate(state.settings.secret_plate) || "99999999";
 
-    if (!plate) {
+    if (!plate && !digitsOnly) {
       setPlateEntryError("יש להזין מספר רכב.");
       return;
     }
 
-    if (plate === secretPlate) {
+    if (plate === secretPlate || digitsOnly === secretPlate) {
       setPinInput("");
       setPinErrorMsg("");
       setPinModalOpen(true);
@@ -768,7 +794,71 @@ export default function ParkingApp() {
     }
     const found = state.activeCars.find((c) => normalizePlate(c.plate) === query);
     if (!found) {
-      setExitLookupFeedback(`לא נמצא רכב חונה עם המספר ${query}.`);
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const mode = state.settings.unregistered_exit_start_mode || "last_shift_start";
+      const customTimeStr = String(state.settings.unregistered_exit_custom_time || "07:00");
+
+      const sortedOpenShifts = [...(state.shifts || [])]
+        .filter((s) => !s.end_time && s.start_time)
+        .sort((a, b) => new Date(b.start_time).getTime() - new Date(a.start_time).getTime());
+
+      const midnightToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+      let inferredEntryDate = midnightToday;
+      let sourceNote = "כניסה משוערת: חצות של אותו יום (00:00)";
+
+      if (mode === "last_shift_start") {
+        if (sortedOpenShifts.length > 0) {
+          const lastShift = sortedOpenShifts[0];
+          const parsedShiftStart = new Date(lastShift.start_time);
+          if (!Number.isNaN(parsedShiftStart.getTime())) {
+            inferredEntryDate = parsedShiftStart;
+            sourceNote = `כניסה משוערת: תחילת משמרת של ${lastShift.worker_name} (${formatTimeShort(parsedShiftStart)})`;
+          }
+        } else {
+          sourceNote = "כניסה משוערת: חצות של אותו יום (00:00) — לא נמצאה משמרת פתוחה";
+        }
+      } else if (mode === "custom_time") {
+        const [hhStr, mmStr] = customTimeStr.split(":");
+        const hh = Number(hhStr);
+        const mm = Number(mmStr);
+        if (Number.isFinite(hh) && Number.isFinite(mm) && hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+          const candidate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, 0, 0);
+          if (candidate.getTime() > now.getTime()) {
+            candidate.setDate(candidate.getDate() - 1);
+          }
+          inferredEntryDate = candidate;
+          sourceNote = `כניסה משוערת: שעה מוגדרת (${formatTimeShort(candidate)})`;
+        }
+      }
+
+      const calc = calculateParkingCost(inferredEntryDate.toISOString(), nowIso, state.settings);
+      const historyRecord = {
+        id: `hist_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        plate: query,
+        entry_time: inferredEntryDate.toISOString(),
+        exit_time: nowIso,
+        amount: calc.amount,
+        estimated_loss: 0,
+        status: "completed",
+        cleanup: false,
+        dateKey: getLocalDateKey(nowIso),
+        monthKey: getLocalMonthKey(nowIso),
+        reason: `יציאת רכב ללא כניסה רשומה · ${sourceNote}`,
+      };
+
+      setExitLookupInput("");
+      setState((prev) => ({
+        ...prev,
+        history: [historyRecord, ...prev.history],
+      }));
+
+      showToast(
+        `רכב ${query} לא הופיע בחניון — חושב מ-${formatTimeShort(inferredEntryDate)} · חיוב ${formatCurrency(calc.amount)}`
+      );
+      if (state.settings.auto_sync && state.settings.sheets_url) {
+        syncStatePost(true);
+      }
       return;
     }
     setExitLookupInput("");
@@ -869,17 +959,80 @@ export default function ParkingApp() {
   const resetAllStoredState = () => {
     if (!isManager) return;
     const fresh = buildSeededInitialState();
-    fresh.activeCars = [];
-    fresh.history = [];
-    fresh.exceptions = [];
-    fresh.todayEntries = 0;
     setState(fresh);
     setSettingsForm(normalizePricingSettings(fresh.settings));
     showToast("הנתונים המקומיים אופסו");
   };
 
   // ==========================================================================
-  // נתוני סימולטור, היסטוריה ודוחות
+  // פעולות כניסה ויציאה ממשמרת (עובד)
+  // ==========================================================================
+  const openShifts = useMemo(
+    () => (Array.isArray(state.shifts) ? state.shifts.filter((s) => !s.end_time) : []),
+    [state.shifts]
+  );
+
+  const handleShiftToggle = (e) => {
+    e.preventDefault();
+    setShiftError("");
+    const cleanName = String(shiftWorkerName || "").trim();
+    if (!cleanName) {
+      setShiftError("יש להזין שם עובד.");
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const existingOpen = (state.shifts || []).find(
+      (s) => !s.end_time && String(s.worker_name || "").trim().toLowerCase() === cleanName.toLowerCase()
+    );
+
+    if (existingOpen) {
+      const startMs = new Date(existingOpen.start_time).getTime();
+      const endMs = new Date(nowIso).getTime();
+      const durationMinutes = Math.max(1, Math.round((endMs - startMs) / 60000));
+
+      setState((prev) => ({
+        ...prev,
+        shifts: (prev.shifts || []).map((s) =>
+          s.id === existingOpen.id
+            ? {
+                ...s,
+                end_time: nowIso,
+                endDateKey: getLocalDateKey(nowIso),
+                durationMinutes,
+              }
+            : s
+        ),
+      }));
+      setShiftWorkerName("");
+      showToast(`יציאה ממשמרת נרשמה עבור ${existingOpen.worker_name}`);
+    } else {
+      const newShift = {
+        id: `shift_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        worker_name: cleanName,
+        start_time: nowIso,
+        end_time: null,
+        startDateKey: getLocalDateKey(nowIso),
+        monthKey: getLocalMonthKey(nowIso),
+        endDateKey: null,
+        durationMinutes: 0,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        shifts: [newShift, ...(prev.shifts || [])],
+      }));
+      setShiftWorkerName("");
+      showToast(`כניסה למשמרת נרשמה עבור ${cleanName}`);
+    }
+
+    if (state.settings.auto_sync && state.settings.sheets_url) {
+      syncStatePost(true);
+    }
+  };
+
+  // ==========================================================================
+  // נתוני סימולטור, היסטוריה, משמרות ודוחות
   // ==========================================================================
   const simulationResult = useMemo(() => {
     const start = new Date(simEntryVal);
@@ -959,6 +1112,57 @@ export default function ParkingApp() {
       .filter((h) => (h.monthKey || getLocalMonthKey(h.exit_time)) === monthKey)
       .reduce((sum, h) => sum + (Number(h.amount) || 0), 0);
 
+    const dailyShifts = state.shifts
+      .filter((s) => getShiftDisplayDateKey(s, nowTick) === dateKey)
+      .map((s) => {
+        const startD = new Date(s.start_time);
+        const endD = s.end_time ? new Date(s.end_time) : null;
+        const mins = s.end_time
+          ? Math.max(1, Number(s.durationMinutes) || Math.round((endD.getTime() - startD.getTime()) / 60000))
+          : Math.max(0, Math.round((nowTick.getTime() - startD.getTime()) / 60000));
+
+        return {
+          ...s,
+          startLabel: formatDateTimeFull(startD),
+          endLabel: endD ? formatDateTimeFull(endD) : "טרם נסגרה",
+          minutes: mins,
+          isOpen: !s.end_time,
+        };
+      });
+
+    const monthlyWorkerMap = new Map();
+    for (const s of state.shifts) {
+      const sMonth = s.monthKey || getLocalMonthKey(s.start_time);
+      if (sMonth !== monthKey) continue;
+      const startD = new Date(s.start_time);
+      const mins = s.end_time
+        ? Math.max(1, Number(s.durationMinutes) || Math.round((new Date(s.end_time).getTime() - startD.getTime()) / 60000))
+        : Math.max(0, Math.round((nowTick.getTime() - startD.getTime()) / 60000));
+      const key = s.worker_name.trim();
+      const prev = monthlyWorkerMap.get(key) || { workerName: key, totalMinutes: 0, shiftsCount: 0, openCount: 0 };
+      prev.totalMinutes += mins;
+      prev.shiftsCount += 1;
+      if (!s.end_time) prev.openCount += 1;
+      monthlyWorkerMap.set(key, prev);
+    }
+    const monthlyWorkers = Array.from(monthlyWorkerMap.values());
+
+    const dailyShiftsLines =
+      dailyShifts.length === 0
+        ? ["אין משמרות ליום זה."]
+        : dailyShifts.map(
+            (ds) =>
+              `- ${ds.worker_name}: כניסה ${ds.startLabel} | יציאה ${ds.endLabel} | ${formatDurationMinutes(ds.minutes)}${ds.isOpen ? " (פתוחה)" : ""}`
+          );
+
+    const monthlyWorkersLines =
+      monthlyWorkers.length === 0
+        ? ["אין שעות עובדים לחודש זה."]
+        : monthlyWorkers.map(
+            (mw) =>
+              `- ${mw.workerName}: ${formatDurationMinutes(mw.totalMinutes)} (${mw.shiftsCount} משמרות${mw.openCount > 0 ? `, ${mw.openCount} פתוחה` : ""})`
+          );
+
     const text = [
       `דוח ניהול חניון חכם — הופק ב-${formatDateTimeFull(new Date())}`,
       `נמען: ${state.settings.report_email || "לא הוגדר"}`,
@@ -967,15 +1171,31 @@ export default function ParkingApp() {
       dailyExc.line,
       `הכנסות מיציאות רגילות ביום ${dateKey}: ${formatCurrency(dailyRevenue)}`,
       ``,
+      `[דוח שעות עובדים יומי — ${dateKey}]`,
+      ...dailyShiftsLines,
+      ``,
       `[סיכום חריגים חודשי — ${monthKey}]`,
       monthlyExc.line,
       `סה"כ הכנסות מיציאות רגילות בחודש ${monthKey}: ${formatCurrency(monthlyRevenue)}`,
       ``,
+      `[דוח שעות עובדים חודשי — ${monthKey}]`,
+      ...monthlyWorkersLines,
+      ``,
       `רכבים חונים כעת בחניון: ${state.activeCars.length} מתוך ${state.settings.total_spots}`,
     ].join("\n");
 
-    return { dateKey, monthKey, dailyExc, monthlyExc, dailyRevenue, monthlyRevenue, text };
-  }, [state]);
+    return {
+      dateKey,
+      monthKey,
+      dailyExc,
+      monthlyExc,
+      dailyRevenue,
+      monthlyRevenue,
+      dailyShifts,
+      monthlyWorkers,
+      text,
+    };
+  }, [state, nowTick]);
 
   const downloadFile = (filename, content, mimeType) => {
     try {
@@ -1016,6 +1236,7 @@ export default function ParkingApp() {
         activeCars: state.activeCars,
         history: state.history,
         exceptions: state.exceptions,
+        shifts: state.shifts,
       },
       null,
       2
@@ -1100,20 +1321,57 @@ export default function ParkingApp() {
           </div>
 
           <nav aria-label="ניווט ראשי" className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setActiveTab("operations")}
-              className={
-                activeTab === "operations"
-                  ? "rounded-full bg-emerald-800 px-4 py-1.5 text-xs font-extrabold text-white shadow-xs transition"
-                  : "rounded-full border border-stone-300 bg-white px-3.5 py-1.5 text-xs font-bold text-stone-700 transition hover:bg-stone-100"
-              }
-            >
-              תפעול חניון
-            </button>
+            {!isManager && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("operations")}
+                  className={
+                    activeTab === "operations"
+                      ? "rounded-full bg-emerald-800 px-4 py-1.5 text-xs font-extrabold text-white shadow-xs transition"
+                      : "rounded-full border border-stone-300 bg-white px-3.5 py-1.5 text-xs font-bold text-stone-700 transition hover:bg-stone-100"
+                  }
+                >
+                  תפעול חניון
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("workerPricing")}
+                  className={
+                    activeTab === "workerPricing"
+                      ? "rounded-full bg-emerald-800 px-4 py-1.5 text-xs font-extrabold text-white shadow-xs transition"
+                      : "rounded-full border border-stone-300 bg-white px-3.5 py-1.5 text-xs font-bold text-stone-700 transition hover:bg-stone-100"
+                  }
+                >
+                  מחירון
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("hoursReport")}
+                  className={
+                    activeTab === "hoursReport"
+                      ? "rounded-full bg-emerald-800 px-4 py-1.5 text-xs font-extrabold text-white shadow-xs transition"
+                      : "rounded-full border border-stone-300 bg-white px-3.5 py-1.5 text-xs font-bold text-stone-700 transition hover:bg-stone-100"
+                  }
+                >
+                  דוח שעות
+                </button>
+              </>
+            )}
 
             {isManager && (
               <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("operations")}
+                  className={
+                    activeTab === "operations"
+                      ? "rounded-full bg-emerald-800 px-4 py-1.5 text-xs font-extrabold text-white shadow-xs transition"
+                      : "rounded-full border border-stone-300 bg-white px-3.5 py-1.5 text-xs font-bold text-stone-700 transition hover:bg-stone-100"
+                  }
+                >
+                  תפעול חניון
+                </button>
                 <button
                   type="button"
                   onClick={() => setActiveTab("pricing")}
@@ -1168,35 +1426,15 @@ export default function ParkingApp() {
       <main className="mx-auto w-full max-w-6xl px-4 pb-20 pt-6 sm:px-6 sm:pt-8">
         {activeTab === "operations" && (
           <section className="space-y-6">
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-              <div className="rounded-2xl border border-stone-200/90 bg-white p-5 shadow-2xs">
-                <span className="text-xs font-bold text-stone-500">בחניון כעת</span>
-                <p className="tabular-nums mt-2 text-3xl font-extrabold text-stone-900">{activeCount}</p>
-              </div>
-              <div className="rounded-2xl border border-stone-200/90 bg-white p-5 shadow-2xs">
-                <span className="text-xs font-bold text-stone-500">כניסות היום</span>
-                <p className="tabular-nums mt-2 text-3xl font-extrabold text-stone-900">
-                  {state.todayDateKey === getLocalDateKey(nowTick) ? state.todayEntries : 0}
-                </p>
-              </div>
-              <div className="rounded-2xl border border-stone-200/90 bg-white p-5 shadow-2xs">
-                <span className="text-xs font-bold text-stone-500">מקומות פנויים</span>
-                <p className="tabular-nums mt-2 text-3xl font-extrabold text-emerald-800">{freeSpots}</p>
-              </div>
+            <div className="rounded-2xl border border-stone-200/90 bg-white p-5 shadow-2xs">
+              <span className="text-xs font-bold text-stone-500">מקומות פנויים</span>
+              <p className="tabular-nums mt-2 text-3xl font-extrabold text-emerald-800">{freeSpots}</p>
             </div>
 
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
               <div className="rounded-3xl border border-stone-200/90 bg-white p-6 shadow-2xs sm:p-7">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-lg font-extrabold text-stone-900">הכנסת רכב</h2>
-                    <p className="mt-0.5 text-xs text-stone-500">
-                      הזן מספר רכב ולחץ <strong>הכנסת רכב</strong>. הקלדת מספר רכב סודי פותחת PIN בעת שליחה.
-                    </p>
-                  </div>
-                  <span className="rounded-full bg-stone-100 px-3 py-1 text-[11px] font-bold text-stone-600">
-                    חינם עד {state.settings.free_minutes} דק׳ · יום: {formatCurrency(state.settings.day_first_hour_minute_rate)}/דק׳ · לילה: {formatCurrency(state.settings.night_first_hour_minute_rate)}/דק׳
-                  </span>
+                <div>
+                  <h2 className="text-lg font-extrabold text-stone-900">הכנסת רכב</h2>
                 </div>
 
                 <form onSubmit={handleEntrySubmit} className="mt-5 space-y-3">
@@ -1248,7 +1486,7 @@ export default function ParkingApp() {
                         setExitLookupInput(e.target.value);
                         if (exitLookupFeedback) setExitLookupFeedback("");
                       }}
-                      placeholder="הזן מספר רכב חונה לביצוע יציאה"
+                      placeholder="הזן מספר רכב לביצוע יציאה"
                       className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50/80 px-4 py-3 text-center text-lg font-extrabold tracking-wider text-stone-900 outline-none transition placeholder:font-normal placeholder:tracking-normal placeholder:text-stone-400 focus:border-stone-900 focus:bg-white focus:ring-4 focus:ring-stone-900/10"
                     />
                   </div>
@@ -1320,6 +1558,132 @@ export default function ParkingApp() {
                   </table>
                 </div>
               )}
+            </div>
+          </section>
+        )}
+
+        {!isManager && activeTab === "workerPricing" && (
+          <section className="space-y-6">
+            <div className="rounded-3xl border border-stone-200/90 bg-white p-6 shadow-2xs sm:p-7">
+              <div className="border-b border-stone-200 pb-4">
+                <span className="text-[11px] font-bold tracking-wider text-emerald-800">תצוגה בלבד</span>
+                <h2 className="text-xl font-extrabold text-stone-900">מחירון חניון</h2>
+                <p className="mt-1 text-xs text-stone-500">
+                  זמן חינם בתחילת חנייה: <strong>{state.settings.free_minutes} דקות</strong>. בכל בלוק (יום או לילה): 60 דקות ראשונות לפי תעריף פתיחה, דקות נוספות לפי תעריף דקה, ועד תקרת המקסימום.
+                </p>
+              </div>
+
+              <div className="mt-5 grid gap-4 md:grid-cols-2">
+                <div className="rounded-2xl border border-amber-200/80 bg-amber-50/40 p-5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-extrabold text-amber-950">תעריף יום</h3>
+                    <span className="tabular-nums rounded-full bg-amber-100 px-3 py-0.5 text-xs font-bold text-amber-950">
+                      {state.settings.day_start} – {state.settings.day_end}
+                    </span>
+                  </div>
+                  <dl className="mt-4 space-y-2.5 text-xs">
+                    <div className="flex items-center justify-between border-b border-amber-200/50 pb-2">
+                      <dt className="font-bold text-stone-600">מחיר לדקה ב-60 דקות הראשונות</dt>
+                      <dd className="tabular-nums font-extrabold text-stone-900">{formatCurrency(state.settings.day_first_hour_minute_rate)}</dd>
+                    </div>
+                    <div className="flex items-center justify-between border-b border-amber-200/50 pb-2">
+                      <dt className="font-bold text-stone-600">מחיר לדקה מעבר ל-60 דקות</dt>
+                      <dd className="tabular-nums font-extrabold text-stone-900">{formatCurrency(state.settings.day_additional_minute_rate)}</dd>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <dt className="font-bold text-stone-600">תקרת מחיר לבלוק יום</dt>
+                      <dd className="tabular-nums font-extrabold text-emerald-900">
+                        {Number(state.settings.day_max_block_charge) > 0 ? formatCurrency(state.settings.day_max_block_charge) : "ללא תקרה"}
+                      </dd>
+                    </div>
+                  </dl>
+                </div>
+
+                <div className="rounded-2xl border border-indigo-200/80 bg-indigo-50/40 p-5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-extrabold text-indigo-950">תעריף לילה</h3>
+                    <span className="tabular-nums rounded-full bg-indigo-100 px-3 py-0.5 text-xs font-bold text-indigo-950">
+                      {state.settings.day_end} – {state.settings.day_start}
+                    </span>
+                  </div>
+                  <dl className="mt-4 space-y-2.5 text-xs">
+                    <div className="flex items-center justify-between border-b border-indigo-200/50 pb-2">
+                      <dt className="font-bold text-stone-600">מחיר לדקה ב-60 דקות הראשונות</dt>
+                      <dd className="tabular-nums font-extrabold text-stone-900">{formatCurrency(state.settings.night_first_hour_minute_rate)}</dd>
+                    </div>
+                    <div className="flex items-center justify-between border-b border-indigo-200/50 pb-2">
+                      <dt className="font-bold text-stone-600">מחיר לדקה מעבר ל-60 דקות</dt>
+                      <dd className="tabular-nums font-extrabold text-stone-900">{formatCurrency(state.settings.night_additional_minute_rate)}</dd>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <dt className="font-bold text-stone-600">תקרת מחיר לבלוק לילה</dt>
+                      <dd className="tabular-nums font-extrabold text-emerald-900">
+                        {Number(state.settings.night_max_block_charge) > 0 ? formatCurrency(state.settings.night_max_block_charge) : "ללא תקרה"}
+                      </dd>
+                    </div>
+                  </dl>
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {!isManager && activeTab === "hoursReport" && (
+          <section className="space-y-6">
+            <div className="rounded-3xl border border-stone-200/90 bg-white p-6 shadow-2xs sm:p-7">
+              <div>
+                <h2 className="text-xl font-extrabold text-stone-900">דוח שעות</h2>
+                <p className="mt-1 text-xs text-stone-500">
+                  הזן שם עובד ולחץ על הכפתור לרישום כניסה או יציאה ממשמרת (אפשרות לחפיפת עובדים).
+                </p>
+              </div>
+
+              <form onSubmit={handleShiftToggle} className="mt-5 space-y-3">
+                <div>
+                  <label htmlFor="shiftWorkerNameInput" className="block text-xs font-bold text-stone-700">שם</label>
+                  <input
+                    id="shiftWorkerNameInput"
+                    type="text"
+                    value={shiftWorkerName}
+                    onChange={(e) => {
+                      setShiftWorkerName(e.target.value);
+                      if (shiftError) setShiftError("");
+                    }}
+                    placeholder="הזן שם עובד"
+                    className="mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50/80 px-4 py-3 text-sm font-bold text-stone-900 outline-none transition focus:border-emerald-700 focus:bg-white focus:ring-4 focus:ring-emerald-700/10"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  className="w-full rounded-xl bg-emerald-800 px-5 py-3.5 text-sm font-extrabold text-white shadow-xs transition hover:bg-emerald-700 active:scale-[0.99]"
+                >
+                  כניסה/יציאה ממשמרת
+                </button>
+              </form>
+              <p className="mt-2 min-h-[20px] text-xs font-bold text-red-600">{shiftError}</p>
+
+              <div className="mt-4 border-t border-stone-200 pt-4">
+                <h3 className="text-xs font-extrabold text-stone-700">עובדים במשמרת כעת</h3>
+                {openShifts.length === 0 ? (
+                  <p className="mt-2 text-xs text-stone-500">אין כרגע עובדים במשמרת פתוחה.</p>
+                ) : (
+                  <div className="mt-2.5 flex flex-wrap gap-2">
+                    {openShifts.map((sh) => (
+                      <span
+                        key={sh.id}
+                        className="inline-flex items-center gap-2 rounded-full border border-emerald-200 bg-emerald-50 px-3.5 py-1.5 text-xs font-extrabold text-emerald-950"
+                      >
+                        <span className="h-2 w-2 rounded-full bg-emerald-600" />
+                        <span>{sh.worker_name}</span>
+                        <span className="tabular-nums text-[11px] font-bold text-emerald-800">
+                          (כניסה: {formatTimeShort(sh.start_time)})
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           </section>
         )}
@@ -1402,6 +1766,64 @@ export default function ParkingApp() {
                       onChange={(e) => setSettingsForm((p) => ({ ...p, manager_pin: e.target.value }))}
                       className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-3.5 py-2.5 text-sm font-bold outline-none focus:border-emerald-700 focus:bg-white"
                     />
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-stone-200 bg-stone-50/70 p-4">
+                  <span className="block text-xs font-extrabold text-stone-800">
+                    חישוב זמן כניסה ביציאה כאשר הרכב אינו מופיע בחניון
+                  </span>
+                  <p className="mt-0.5 text-[11px] text-stone-500">
+                    בחר אפשרות אחת לקביעת נקודת ההתחלה לחישוב זמן השהייה והחיוב לרכב יוצא ללא כניסה רשומה.
+                  </p>
+
+                  <div role="radiogroup" aria-label="חישוב זמן כניסה לרכב ללא כניסה רשומה" className="mt-3 space-y-2.5">
+                    <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-stone-200 bg-white px-3.5 py-2.5 text-xs font-extrabold text-stone-900">
+                      <input
+                        type="radio"
+                        name="unregisteredExitStartMode"
+                        value="last_shift_start"
+                        checked={(settingsForm.unregistered_exit_start_mode || "last_shift_start") === "last_shift_start"}
+                        onChange={(e) => setSettingsForm((p) => ({ ...p, unregistered_exit_start_mode: e.target.value }))}
+                        className="h-4 w-4 accent-emerald-800"
+                      />
+                      <span>תחילת משמרת של עובד אחרון</span>
+                    </label>
+
+                    <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-stone-200 bg-white px-3.5 py-2.5 text-xs font-extrabold text-stone-900">
+                      <input
+                        type="radio"
+                        name="unregisteredExitStartMode"
+                        value="midnight_today"
+                        checked={settingsForm.unregistered_exit_start_mode === "midnight_today"}
+                        onChange={(e) => setSettingsForm((p) => ({ ...p, unregistered_exit_start_mode: e.target.value }))}
+                        className="h-4 w-4 accent-emerald-800"
+                      />
+                      <span>חצות</span>
+                    </label>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-stone-200 bg-white px-3.5 py-2.5">
+                      <label className="flex cursor-pointer items-center gap-2.5 text-xs font-extrabold text-stone-900">
+                        <input
+                          type="radio"
+                          name="unregisteredExitStartMode"
+                          value="custom_time"
+                          checked={settingsForm.unregistered_exit_start_mode === "custom_time"}
+                          onChange={(e) => setSettingsForm((p) => ({ ...p, unregistered_exit_start_mode: e.target.value }))}
+                          className="h-4 w-4 accent-emerald-800"
+                        />
+                        <span>בחירת שעה</span>
+                      </label>
+
+                      <input
+                        id="cfgUnregisteredExitCustomTime"
+                        type="time"
+                        disabled={settingsForm.unregistered_exit_start_mode !== "custom_time"}
+                        value={settingsForm.unregistered_exit_custom_time || "07:00"}
+                        onChange={(e) => setSettingsForm((p) => ({ ...p, unregistered_exit_custom_time: e.target.value }))}
+                        className="tabular-nums rounded-xl border border-stone-300 bg-stone-50 px-3 py-1.5 text-xs font-extrabold text-stone-900 outline-none focus:border-emerald-700 focus:bg-white disabled:cursor-not-allowed disabled:opacity-50"
+                      />
+                    </div>
                   </div>
                 </div>
 
@@ -1546,16 +1968,32 @@ export default function ParkingApp() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  <button type="button" onClick={() => applySimulatorPreset("short_free")} className="rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-extrabold text-emerald-900 hover:bg-emerald-100">
+                  <button
+                    type="button"
+                    onClick={() => applySimulatorPreset("short_free")}
+                    className="rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-extrabold text-emerald-900 hover:bg-emerald-100"
+                  >
                     חנייה קצרה חינם
                   </button>
-                  <button type="button" onClick={() => applySimulatorPreset("day")} className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-extrabold text-amber-950 hover:bg-amber-100">
+                  <button
+                    type="button"
+                    onClick={() => applySimulatorPreset("day")}
+                    className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-extrabold text-amber-950 hover:bg-amber-100"
+                  >
                     חניית יום
                   </button>
-                  <button type="button" onClick={() => applySimulatorPreset("overnight")} className="rounded-xl border border-indigo-300 bg-indigo-50 px-3 py-2 text-xs font-extrabold text-indigo-950 hover:bg-indigo-100">
+                  <button
+                    type="button"
+                    onClick={() => applySimulatorPreset("overnight")}
+                    className="rounded-xl border border-indigo-300 bg-indigo-50 px-3 py-2 text-xs font-extrabold text-indigo-950 hover:bg-indigo-100"
+                  >
                     חניית לילה
                   </button>
-                  <button type="button" onClick={() => applySimulatorPreset("multiday")} className="rounded-xl border border-stone-300 bg-stone-100 px-3 py-2 text-xs font-extrabold text-stone-800 hover:bg-stone-200">
+                  <button
+                    type="button"
+                    onClick={() => applySimulatorPreset("multiday")}
+                    className="rounded-xl border border-stone-300 bg-stone-100 px-3 py-2 text-xs font-extrabold text-stone-800 hover:bg-stone-200"
+                  >
                     חנייה רב-יומית
                   </button>
                 </div>
@@ -1604,9 +2042,13 @@ export default function ParkingApp() {
                     ) : (
                       <div className="mt-3 space-y-1.5">
                         {simulationResult.data.blocks.map((b) => (
-                          <div key={b.blockIndex} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200 bg-white px-3.5 py-2 text-xs">
+                          <div
+                            key={b.blockIndex}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200 bg-white px-3.5 py-2 text-xs"
+                          >
                             <span className="font-bold text-stone-800">
-                              {b.periodLabel} #{b.blockIndex} ({b.fromLabel} ← {b.toLabel}) · {b.minutes} דק׳ ({b.first60Minutes} דק׳ × {formatCurrency(b.firstHourMinuteRate)} + {b.extraMinutes} דק׳ × {formatCurrency(b.extraRatePerMinute)})
+                              {b.periodLabel} #{b.blockIndex} ({b.fromLabel} ← {b.toLabel}) · {b.minutes} דק׳ ({b.first60Minutes} דק׳ ×{" "}
+                              {formatCurrency(b.firstHourMinuteRate)} + {b.extraMinutes} דק׳ × {formatCurrency(b.extraRatePerMinute)})
                               {b.cap > 0 ? ` · מקס ${formatCurrency(b.cap)}` : ""}
                             </span>
                             <span className="tabular-nums font-extrabold text-emerald-900">{formatCurrency(b.charge)}</span>
@@ -1711,7 +2153,7 @@ export default function ParkingApp() {
                         <th className="px-4 py-3">מספר רכב</th>
                         <th className="px-4 py-3">כניסה</th>
                         <th className="px-4 py-3">יציאה / ניקוי</th>
-                        <th className="px-4 py-3">סוג</th>
+                        <th className="px-4 py-3">סוג / הערה</th>
                         <th className="px-4 py-3">תשלום</th>
                         <th className="px-4 py-3">הפסד משוער</th>
                       </tr>
@@ -1723,17 +2165,22 @@ export default function ParkingApp() {
                           <tr key={row.id} className="hover:bg-stone-50/80">
                             <td dir="ltr" className="tabular-nums px-4 py-3.5 text-right font-extrabold text-stone-900">{row.plate}</td>
                             <td className="tabular-nums px-4 py-3.5 text-xs font-semibold text-stone-600">{formatDateTimeFull(row.entry_time)}</td>
-                            <td className="tabular-nums px-4 py-3.5 text-xs font-semibold text-stone-600">{formatDateTimeFull(row.cleaned_at || row.exit_time)}</td>
+                            <td className="tabular-nums px-4 py-3.5 text-xs font-semibold text-stone-600">
+                              {formatDateTimeFull(row.cleaned_at || row.exit_time)}
+                            </td>
                             <td className="px-4 py-3.5">
-                              {isExc ? (
-                                <span className="inline-block rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-extrabold text-amber-900">
-                                  חריג · ניקוי חניון
-                                </span>
-                              ) : (
-                                <span className="inline-block rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-extrabold text-emerald-900">
-                                  יציאה רגילה
-                                </span>
-                              )}
+                              <div className="flex flex-col gap-1">
+                                {isExc ? (
+                                  <span className="inline-block w-fit rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-extrabold text-amber-900">
+                                    חריג · ניקוי חניון
+                                  </span>
+                                ) : (
+                                  <span className="inline-block w-fit rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-extrabold text-emerald-900">
+                                    יציאה רגילה
+                                  </span>
+                                )}
+                                {row.reason && <span className="text-[11px] text-stone-500">{row.reason}</span>}
+                              </div>
                             </td>
                             <td className={`tabular-nums px-4 py-3.5 font-extrabold ${isExc ? "text-stone-700" : "text-emerald-900"}`}>
                               {formatCurrency(row.amount)}
@@ -1758,9 +2205,9 @@ export default function ParkingApp() {
               <div className="flex flex-wrap items-start justify-between gap-4 border-b border-stone-200 pb-4">
                 <div>
                   <span className="text-[11px] font-bold tracking-wider text-emerald-800">דוחות והחלטות משמרות</span>
-                  <h2 className="text-xl font-extrabold text-stone-900">סיכום חריגים יומי וחודשי והפקת דוח</h2>
+                  <h2 className="text-xl font-extrabold text-stone-900">דוח שעות, חריגים והפקת דוח</h2>
                   <p className="mt-1 text-xs text-stone-500">
-                    בחר יום וחודש לבחינת היקף החריגים והפסד משוער, או הפק דוח מלא להעתקה, מייל או ייצוא.
+                    בחר יום וחודש לבחינת שעות העובדים, החריגים והפסד משוער, או הפק דוח מלא להעתקה, מייל או ייצוא.
                   </p>
                 </div>
 
@@ -1802,8 +2249,13 @@ export default function ParkingApp() {
                     id="reportDatePicker"
                     type="date"
                     dir="ltr"
-                    value={state.selectedReportDate}
-                    onChange={(e) => setState((prev) => ({ ...prev, selectedReportDate: e.target.value || getLocalDateKey(new Date()) }))}
+                    value={reportPayload.dateKey}
+                    onChange={(e) =>
+                      setState((prev) => ({
+                        ...prev,
+                        selectedReportDate: e.target.value || getLocalDateKey(new Date()),
+                      }))
+                    }
                     className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-3 py-2 text-xs font-bold"
                   />
                 </div>
@@ -1813,8 +2265,13 @@ export default function ParkingApp() {
                     id="reportMonthPicker"
                     type="month"
                     dir="ltr"
-                    value={state.selectedReportMonth}
-                    onChange={(e) => setState((prev) => ({ ...prev, selectedReportMonth: e.target.value || getLocalMonthKey(new Date()) }))}
+                    value={reportPayload.monthKey}
+                    onChange={(e) =>
+                      setState((prev) => ({
+                        ...prev,
+                        selectedReportMonth: e.target.value || getLocalMonthKey(new Date()),
+                      }))
+                    }
                     className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-3 py-2 text-xs font-bold"
                   />
                 </div>
@@ -1842,6 +2299,61 @@ export default function ParkingApp() {
                 </div>
               </div>
 
+              <div className="mt-5 grid gap-4 lg:grid-cols-2">
+                <div className="rounded-2xl border border-stone-200 bg-stone-50/60 p-4">
+                  <h3 className="text-xs font-extrabold text-stone-900">דוח שעות עובדים יומי ({reportPayload.dateKey})</h3>
+                  {reportPayload.dailyShifts.length === 0 ? (
+                    <p className="mt-2 text-xs text-stone-500">אין משמרות ליום זה.</p>
+                  ) : (
+                    <div className="mt-2.5 space-y-2 text-xs">
+                      {reportPayload.dailyShifts.map((ds) => (
+                        <div
+                          key={ds.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200 bg-white px-3.5 py-2.5"
+                        >
+                          <div>
+                            <span className="font-extrabold text-stone-900">{ds.worker_name}</span>
+                            {ds.isOpen && (
+                              <span className="mr-2 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-900">
+                                משמרת פתוחה
+                              </span>
+                            )}
+                            <p className="tabular-nums mt-0.5 text-[11px] text-stone-500">
+                              כניסה: {ds.startLabel} · יציאה: {ds.endLabel}
+                            </p>
+                          </div>
+                          <span className="tabular-nums font-extrabold text-emerald-900">{formatDurationMinutes(ds.minutes)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-2xl border border-stone-200 bg-stone-50/60 p-4">
+                  <h3 className="text-xs font-extrabold text-stone-900">סיכום שעות עובדים חודשי ({reportPayload.monthKey})</h3>
+                  {reportPayload.monthlyWorkers.length === 0 ? (
+                    <p className="mt-2 text-xs text-stone-500">אין שעות עובדים לחודש זה.</p>
+                  ) : (
+                    <div className="mt-2.5 space-y-2 text-xs">
+                      {reportPayload.monthlyWorkers.map((mw) => (
+                        <div
+                          key={mw.workerName}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-stone-200 bg-white px-3.5 py-2.5"
+                        >
+                          <div>
+                            <span className="font-extrabold text-stone-900">{mw.workerName}</span>
+                            <p className="mt-0.5 text-[11px] text-stone-500">
+                              {mw.shiftsCount} משמרות{mw.openCount > 0 ? ` · ${mw.openCount} פתוחה` : ""}
+                            </p>
+                          </div>
+                          <span className="tabular-nums font-extrabold text-emerald-900">{formatDurationMinutes(mw.totalMinutes)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
               <div className="mt-4">
                 <label htmlFor="reportTextBox" className="block text-xs font-bold text-stone-600">נוסח הדוח המלא</label>
                 <textarea
@@ -1860,7 +2372,7 @@ export default function ParkingApp() {
                   <span className="text-[11px] font-bold tracking-wider text-emerald-800">סנכרון ענן</span>
                   <h2 className="text-xl font-extrabold text-stone-900">סנכרון Google Sheets (GET & POST syncState)</h2>
                   <p className="mt-1 text-xs text-stone-500">
-                    חבר כתובת Google Apps Script Web App וסיסמת גישה ושמור מצב מלא מול הגיליון עם גיבוי מקומי אוטומטי.
+                    חבר כתובת Google Apps Script Web App ושמור מצב מלא מול הגיליון עם גיבוי מקומי אוטומטי.
                   </p>
                 </div>
 
@@ -1884,7 +2396,9 @@ export default function ParkingApp() {
 
               <div className="mt-4 grid gap-3 sm:grid-cols-12 sm:items-end">
                 <div className="sm:col-span-6">
-                  <label htmlFor="cfgSheetsUrl" className="block text-xs font-bold text-stone-700">כתובת Google Apps Script Web App URL</label>
+                  <label htmlFor="cfgSheetsUrl" className="block text-xs font-bold text-stone-700">
+                    כתובת Google Apps Script Web App URL
+                  </label>
                   <input
                     id="cfgSheetsUrl"
                     type="url"
@@ -1934,171 +2448,178 @@ export default function ParkingApp() {
             </div>
           </section>
         )}
-      </main>
 
-      {/* חלונית אימות קוד PIN למנהל */}
-      {pinModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
-          <div className="w-full max-w-sm rounded-3xl border border-stone-200 bg-white p-6 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <span className="rounded-xl bg-emerald-50 px-3 py-1 text-xs font-extrabold text-emerald-900">אימות מנהל</span>
-              <button
-                type="button"
-                onClick={() => setPinModalOpen(false)}
-                className="rounded-lg p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700"
-              >
-                ✕
-              </button>
-            </div>
-            <h2 className="mt-3 text-lg font-extrabold text-stone-900">הזן קוד PIN למנהל</h2>
-            <p className="mt-1 text-xs text-stone-500">זוהה מספר רכב ניהולי. הזן קוד PIN כדי להיכנס לאזור המנהל.</p>
-
-            <form onSubmit={handlePinSubmit} className="mt-4 space-y-3">
-              <div>
-                <label htmlFor="pinInput" className="block text-xs font-bold text-stone-700">קוד PIN</label>
-                <input
-                  id="pinInput"
-                  type="password"
-                  inputMode="numeric"
-                  autoComplete="off"
-                  autoFocus
-                  value={pinInput}
-                  onChange={(e) => {
-                    setPinInput(e.target.value);
-                    if (pinErrorMsg) setPinErrorMsg("");
-                  }}
-                  placeholder="••••"
-                  className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-4 py-3 text-center text-xl font-extrabold tracking-[0.35em] text-stone-900 outline-none focus:border-emerald-700 focus:bg-white"
-                />
+        {/* חלונית פירוט חישוב חיוב */}
+        {breakdownCar && breakdownCalc && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
+            <div className="w-full max-w-lg rounded-3xl border border-stone-200 bg-white p-6 shadow-2xl">
+              <div className="flex items-center justify-between border-b border-stone-200 pb-3">
+                <div>
+                  <h2 className="text-lg font-extrabold text-stone-900">פירוט חישוב חיוב</h2>
+                  <p className="text-xs text-stone-500">
+                    רכב {breakdownCar.plate} · כניסה: {formatDateTimeFull(breakdownCar.entry_time)} · משך: {formatDurationMinutes(breakdownCalc.totalMinutes)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setBreakdownCarId(null)}
+                  className="rounded-lg p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700"
+                >
+                  ✕
+                </button>
               </div>
-              <p className="min-h-[18px] text-xs font-bold text-red-600">{pinErrorMsg}</p>
-              <div className="flex items-center gap-2 pt-1">
-                <button type="submit" className="flex-1 rounded-xl bg-emerald-800 px-4 py-3 text-sm font-extrabold text-white transition hover:bg-emerald-700">
-                  אשר כניסה
+
+              <div className="mt-4 max-h-72 space-y-2 overflow-y-auto text-xs">
+                {breakdownCalc.isFreeShortStay ? (
+                  <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 font-bold text-emerald-900">
+                    {breakdownCalc.note}.
+                  </div>
+                ) : (
+                  breakdownCalc.blocks.map((blk) => (
+                    <div key={blk.blockIndex} className="flex items-center justify-between rounded-2xl border border-stone-200/80 bg-stone-50/75 px-4 py-3">
+                      <div>
+                        <span className="font-extrabold text-stone-900">{blk.periodLabel} #{blk.blockIndex}</span>
+                        <p className="mt-0.5 text-[11px] text-stone-500">
+                          {blk.fromLabel} ← {blk.toLabel} · {blk.minutes} דק׳ ({blk.first60Minutes} דק׳ × {formatCurrency(blk.firstHourMinuteRate)} + {blk.extraMinutes} דק׳ × {formatCurrency(blk.extraRatePerMinute)})
+                          {blk.cap > 0 ? ` · מקס ${formatCurrency(blk.cap)}${blk.capped ? " (מוגבל במקסימום)" : ""}` : ""}
+                        </p>
+                      </div>
+                      <div className="text-left">
+                        <span className="tabular-nums text-sm font-extrabold text-emerald-900">{formatCurrency(blk.charge)}</span>
+                        <p className="tabular-nums text-[10px] font-bold text-stone-400">מצטבר: {formatCurrency(blk.cumulativeAmount)}</p>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div className="mt-4 flex items-center justify-between rounded-2xl bg-emerald-900 px-5 py-3.5 text-white">
+                <span className="text-xs font-bold text-emerald-100">סה"כ חיוב משוער כעת</span>
+                <span className="tabular-nums text-2xl font-extrabold">{formatCurrency(breakdownCalc.amount)}</span>
+              </div>
+
+              <div className="mt-4 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setBreakdownCarId(null)}
+                  className="rounded-xl bg-stone-900 px-5 py-2.5 text-xs font-extrabold text-white hover:bg-stone-800"
+                >
+                  סגור
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* חלונית אימות קוד PIN למנהל */}
+        {pinModalOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true" aria-labelledby="pinModalTitle">
+            <div className="w-full max-w-sm rounded-3xl border border-stone-200 bg-white p-6 shadow-2xl">
+              <div className="flex items-center justify-between">
+                <span className="rounded-xl bg-emerald-50 px-3 py-1 text-xs font-extrabold text-emerald-900">אימות מנהל</span>
+                <button
+                  type="button"
+                  aria-label="סגור חלון"
+                  onClick={() => {
+                    setPinModalOpen(false);
+                    setPinErrorMsg("");
+                  }}
+                  className="rounded-lg p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700"
+                >
+                  ✕
+                </button>
+              </div>
+              <h2 id="pinModalTitle" className="mt-3 text-lg font-extrabold text-stone-900">הזן קוד PIN למנהל</h2>
+              <p className="mt-1 text-xs text-stone-500">זוהה מספר רכב ניהולי. הזן קוד PIN כדי להיכנס לאזור המנהל.</p>
+
+              <form onSubmit={handlePinSubmit} className="mt-4 space-y-3">
+                <div>
+                  <label htmlFor="pinModalInput" className="block text-xs font-bold text-stone-700">קוד PIN</label>
+                  <input
+                    id="pinModalInput"
+                    type="password"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    autoFocus
+                    value={pinInput}
+                    onChange={(e) => {
+                      setPinInput(e.target.value);
+                      if (pinErrorMsg) setPinErrorMsg("");
+                    }}
+                    placeholder="••••"
+                    className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-4 py-3 text-center text-xl font-extrabold tracking-[0.35em] text-stone-900 outline-none focus:border-emerald-700 focus:bg-white"
+                  />
+                </div>
+                <p className="min-h-[18px] text-xs font-bold text-red-600">{pinErrorMsg}</p>
+                <div className="flex items-center gap-2 pt-1">
+                  <button type="submit" className="flex-1 rounded-xl bg-emerald-800 px-4 py-3 text-sm font-extrabold text-white transition hover:bg-emerald-700">
+                    אשר כניסה
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPinModalOpen(false);
+                      setPinErrorMsg("");
+                    }}
+                    className="rounded-xl border border-stone-300 bg-white px-4 py-3 text-sm font-bold text-stone-700 transition hover:bg-stone-100"
+                  >
+                    ביטול
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* חלונית אישור ניקוי חניון */}
+        {cleanupModalOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
+            <div className="w-full max-w-md rounded-3xl border border-stone-200 bg-white p-6 shadow-2xl">
+              <span className="rounded-xl bg-amber-100 px-3 py-1 text-xs font-extrabold text-amber-900">ניקוי חניון</span>
+              <h2 className="mt-3 text-lg font-extrabold text-stone-900">לבצע ניקוי חניון ואיפוס לחיוב 0 ₪?</h2>
+              <p className="mt-2 text-xs leading-relaxed text-stone-600">
+                {state.activeCars.length === 0
+                  ? "אין רכבים חונים כעת בחניון. אישור יבצע ניקוי של 0 רכבים."
+                  : `ייסגרו ${state.activeCars.length} רכבים חונים עם חיוב 0 ₪ ויישמרו כחריגים. הפסד כספי מוערך כעת: ${formatCurrency(
+                      state.activeCars.reduce(
+                        (acc, car) => acc + calculateParkingCost(car.entry_time, nowTick.toISOString(), state.settings).amount,
+                        0
+                      )
+                    )}.`}
+              </p>
+
+              <div className="mt-5 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={performMorningCleanup}
+                  className="flex-1 rounded-xl bg-amber-700 px-4 py-3 text-xs font-extrabold text-white transition hover:bg-amber-800"
+                >
+                  אשר ניקוי חניון
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPinModalOpen(false)}
-                  className="rounded-xl border border-stone-300 bg-white px-4 py-3 text-sm font-bold text-stone-700 transition hover:bg-stone-100"
+                  onClick={() => setCleanupModalOpen(false)}
+                  className="rounded-xl border border-stone-300 bg-white px-4 py-3 text-xs font-bold text-stone-700 hover:bg-stone-100"
                 >
                   ביטול
                 </button>
               </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* חלונית פירוט חישוב חיוב */}
-      {breakdownCar && breakdownCalc && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
-          <div className="w-full max-w-lg rounded-3xl border border-stone-200 bg-white p-6 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-stone-200 pb-3">
-              <div>
-                <h2 className="text-lg font-extrabold text-stone-900">פירוט חישוב חיוב</h2>
-                <p className="text-xs text-stone-500">
-                  רכב {breakdownCar.plate} · כניסה: {formatDateTimeFull(breakdownCar.entry_time)} · משך: {formatDurationMinutes(breakdownCalc.totalMinutes)}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setBreakdownCarId(null)}
-                className="rounded-lg p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700"
-              >
-                ✕
-              </button>
-            </div>
-
-            <div className="mt-4 max-h-72 space-y-2 overflow-y-auto text-xs">
-              {breakdownCalc.isFreeShortStay ? (
-                <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 font-bold text-emerald-900">
-                  {breakdownCalc.note}.
-                </div>
-              ) : (
-                breakdownCalc.blocks.map((blk) => (
-                  <div key={blk.blockIndex} className="flex items-center justify-between rounded-2xl border border-stone-200/80 bg-stone-50/75 px-4 py-3">
-                    <div>
-                      <span className="font-extrabold text-stone-900">{blk.periodLabel} #{blk.blockIndex}</span>
-                      <p className="mt-0.5 text-[11px] text-stone-500">
-                        {blk.fromLabel} ← {blk.toLabel} · {blk.minutes} דק׳ ({blk.first60Minutes} דק׳ × {formatCurrency(blk.firstHourMinuteRate)} + {blk.extraMinutes} דק׳ × {formatCurrency(blk.extraRatePerMinute)})
-                        {blk.cap > 0 ? ` · מקס ${formatCurrency(blk.cap)}${blk.capped ? " (מוגבל במקסימום)" : ""}` : ""}
-                      </p>
-                    </div>
-                    <div className="text-left">
-                      <span className="tabular-nums text-sm font-extrabold text-emerald-900">{formatCurrency(blk.charge)}</span>
-                      <p className="tabular-nums text-[10px] font-bold text-stone-400">מצטבר: {formatCurrency(blk.cumulativeAmount)}</p>
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-
-            <div className="mt-4 flex items-center justify-between rounded-2xl bg-emerald-900 px-5 py-3.5 text-white">
-              <span className="text-xs font-bold text-emerald-100">סה"כ חיוב משוער כעת</span>
-              <span className="tabular-nums text-2xl font-extrabold">{formatCurrency(breakdownCalc.amount)}</span>
-            </div>
-
-            <div className="mt-4 flex justify-end">
-              <button
-                type="button"
-                onClick={() => setBreakdownCarId(null)}
-                className="rounded-xl bg-stone-900 px-5 py-2.5 text-xs font-extrabold text-white hover:bg-stone-800"
-              >
-                סגור
-              </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* חלונית אישור ניקוי חניון */}
-      {cleanupModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
-          <div className="w-full max-w-md rounded-3xl border border-stone-200 bg-white p-6 shadow-2xl">
-            <span className="rounded-xl bg-amber-100 px-3 py-1 text-xs font-extrabold text-amber-900">ניקוי חניון</span>
-            <h2 className="mt-3 text-lg font-extrabold text-stone-900">לבצע ניקוי חניון ואיפוס לחיוב 0 ₪?</h2>
-            <p className="mt-2 text-xs leading-relaxed text-stone-600">
-              {state.activeCars.length === 0
-                ? "אין רכבים חונים כעת בחניון. אישור יבצע ניקוי של 0 רכבים."
-                : `ייסגרו ${state.activeCars.length} רכבים חונים עם חיוב 0 ₪ ויישמרו כחריגים. הפסד כספי מוערך כעת: ${formatCurrency(
-                    state.activeCars.reduce(
-                      (acc, car) => acc + calculateParkingCost(car.entry_time, nowTick.toISOString(), state.settings).amount,
-                      0
-                    )
-                  )}.`}
-            </p>
-
-            <div className="mt-5 flex items-center gap-2">
-              <button
-                type="button"
-                onClick={performMorningCleanup}
-                className="flex-1 rounded-xl bg-amber-700 px-4 py-3 text-xs font-extrabold text-white transition hover:bg-amber-800"
-              >
-                אשר ניקוי חניון
-              </button>
-              <button
-                type="button"
-                onClick={() => setCleanupModalOpen(false)}
-                className="rounded-xl border border-stone-300 bg-white px-4 py-3 text-xs font-bold text-stone-700 hover:bg-stone-100"
-              >
-                ביטול
-              </button>
-            </div>
+        {/* חיווי הודעות צף */}
+        {toast.visible && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2.5 rounded-full bg-stone-900 px-5 py-3 text-xs font-bold text-white shadow-xl sm:text-sm"
+          >
+            <span className={`h-2.5 w-2.5 rounded-full ${toast.isError ? "bg-red-400" : "bg-emerald-400"}`} />
+            <span>{toast.message}</span>
           </div>
-        </div>
-      )}
-
-      {/* חיווי הודעות צף */}
-      {toast.visible && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2.5 rounded-full bg-stone-900 px-5 py-3 text-xs font-bold text-white shadow-xl sm:text-sm"
-        >
-          <span className={`h-2.5 w-2.5 rounded-full ${toast.isError ? "bg-red-400" : "bg-emerald-400"}`} />
-          <span>{toast.message}</span>
-        </div>
-      )}
+        )}
+      </main>
     </div>
   );
 }
