@@ -1,1852 +1,2102 @@
-import React, { useState, useEffect, useMemo, useCallback } from "react";
-import {
-  LogIn,
-  LogOut,
-  SquareParking,
-  LayoutDashboard,
-  History,
-  Receipt,
-  ShieldCheck,
-  KeyRound,
-  Car,
-  ArrowLeft,
-  Check,
-  Mail,
-  Save,
-  Copy,
-  Download,
-  RotateCcw,
-  Database,
-  Search,
-  X,
-  Calendar,
-  AlertCircle,
-  CheckCircle2,
-  Upload,
-  SlidersHorizontal,
-} from "lucide-react";
-import { readStorageSync, writeStorageDurable, hydrateFromNative } from "./storage";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 
-const CURRENCY = "₪";
-const DAY_MS = 86400000;
-const ENABLE_DEMO_SEED = false;
+// ============================================================================
+// מפתחות אחסון והגדרות ברירת מחדל למחירון ולחיבור Google Sheets
+// ============================================================================
+const STORAGE_KEY = "parking_smart_demo_state_v2";
 
 const DEFAULT_SETTINGS = {
-  lot_name: "החניון שלי",
-  capacity: 50,
+  total_spots: 80,
   free_minutes: 15,
-  day_start: "07:00",
-  day_end: "19:00",
-  day_first_60: 10,
-  day_per_minute: 0.2,
-  day_max: 60,
-  night_first_60: 8,
-  night_per_minute: 0.15,
-  night_max: 40,
-  report_email: "manager@parking.co.il",
-};
-
-const DEFAULT_MANAGER = {
+  freeMinutes: 15,
   secret_plate: "99999999",
-  pin: "1234",
+  manager_pin: "1234",
+  day_start: "07:00",
+  dayStart: "07:00",
+  day_end: "19:00",
+  dayEnd: "19:00",
+  day_first_hour_minute_rate: 0.35,
+  dayFirstHourMinuteRate: 0.35,
+  day_additional_minute_rate: 0.2,
+  dayExtraMinuteRate: 0.2,
+  day_max_block_charge: 60,
+  dayMaxCap: 60,
+  night_first_hour_minute_rate: 0.25,
+  nightFirstHourMinuteRate: 0.25,
+  night_additional_minute_rate: 0.15,
+  nightExtraMinuteRate: 0.15,
+  night_max_block_charge: 40,
+  nightMaxCap: 40,
+  sheets_url: "",
+  sheets_password: "",
+  auto_sync: true,
+  report_email: "manager@parking-demo.local",
 };
 
-const round2 = (value) => Math.round((Number(value) || 0) * 100) / 100;
-
-function parseClock(value, fallback) {
-  const match = /^(\d{1,2}):(\d{2})$/.exec(String(value || "").trim());
-  if (!match) return fallback;
-  const hours = Math.min(23, Number(match[1]));
-  const minutes = Math.min(59, Number(match[2]));
-  return hours * 60 + minutes;
+function pad2(num) {
+  return String(num).padStart(2, "0");
 }
 
-function bucketFor(timeMs, dayStart, dayEnd) {
-  const d = new Date(timeMs);
-  const minuteOfDay = d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60;
-  if (dayStart < dayEnd) return minuteOfDay >= dayStart && minuteOfDay < dayEnd ? "day" : "night";
-  return minuteOfDay >= dayStart || minuteOfDay < dayEnd ? "day" : "night";
+function getLocalDateKey(dateInput) {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  const valid = Number.isNaN(d.getTime()) ? new Date() : d;
+  return `${valid.getFullYear()}-${pad2(valid.getMonth() + 1)}-${pad2(valid.getDate())}`;
 }
 
-function nextBoundary(timeMs, dayStart, dayEnd) {
-  const d = new Date(timeMs);
-  const base = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-  const candidates = [];
-  for (let offset = -1; offset <= 2; offset += 1) {
-    const dayBase = base + offset * DAY_MS;
-    candidates.push(dayBase + dayStart * 60000, dayBase + dayEnd * 60000);
+function getLocalMonthKey(dateInput) {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  const valid = Number.isNaN(d.getTime()) ? new Date() : d;
+  return `${valid.getFullYear()}-${pad2(valid.getMonth() + 1)}`;
+}
+
+function toDateTimeLocalValue(dateInput) {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  const valid = Number.isNaN(d.getTime()) ? new Date() : d;
+  return `${valid.getFullYear()}-${pad2(valid.getMonth() + 1)}-${pad2(valid.getDate())}T${pad2(valid.getHours())}:${pad2(valid.getMinutes())}`;
+}
+
+function normalizePricingSettings(rawSettings) {
+  const s = { ...DEFAULT_SETTINGS, ...(rawSettings || {}) };
+  const freeMinutes = Math.max(0, Number(s.freeMinutes ?? s.free_minutes ?? 0) || 0);
+  const dayStart = s.dayStart || s.day_start || "07:00";
+  const dayEnd = s.dayEnd || s.day_end || "19:00";
+
+  const dayFirstHourMinuteRate = Math.max(
+    0,
+    Number(s.dayFirstHourMinuteRate ?? s.day_first_hour_minute_rate ?? 0.35) || 0
+  );
+  const dayExtraMinuteRate = Math.max(
+    0,
+    Number(s.dayExtraMinuteRate ?? s.day_additional_minute_rate ?? 0.2) || 0
+  );
+  const dayMaxCap = Math.max(0, Number(s.dayMaxCap ?? s.day_max_block_charge ?? 0) || 0);
+
+  const nightFirstHourMinuteRate = Math.max(
+    0,
+    Number(s.nightFirstHourMinuteRate ?? s.night_first_hour_minute_rate ?? 0.25) || 0
+  );
+  const nightExtraMinuteRate = Math.max(
+    0,
+    Number(s.nightExtraMinuteRate ?? s.night_additional_minute_rate ?? 0.15) || 0
+  );
+  const nightMaxCap = Math.max(0, Number(s.nightMaxCap ?? s.night_max_block_charge ?? 0) || 0);
+
+  return {
+    ...s,
+    free_minutes: freeMinutes,
+    freeMinutes,
+    day_start: dayStart,
+    dayStart,
+    day_end: dayEnd,
+    dayEnd,
+    day_first_hour_minute_rate: dayFirstHourMinuteRate,
+    dayFirstHourMinuteRate,
+    day_additional_minute_rate: dayExtraMinuteRate,
+    dayExtraMinuteRate,
+    day_max_block_charge: dayMaxCap,
+    dayMaxCap,
+    night_first_hour_minute_rate: nightFirstHourMinuteRate,
+    nightFirstHourMinuteRate,
+    night_additional_minute_rate: nightExtraMinuteRate,
+    nightExtraMinuteRate,
+    night_max_block_charge: nightMaxCap,
+    nightMaxCap,
+  };
+}
+
+function buildSeededInitialState() {
+  const now = new Date();
+  const todayKey = getLocalDateKey(now);
+  const monthKey = getLocalMonthKey(now);
+  const settings = normalizePricingSettings(DEFAULT_SETTINGS);
+
+  return {
+    settings,
+    activeCars: [
+      {
+        id: "seed_car_1",
+        plate: "12345678",
+        entry_time: new Date(now.getTime() - 45 * 60000).toISOString(),
+        status: "parked",
+      },
+      {
+        id: "seed_car_2",
+        plate: "87654321",
+        entry_time: new Date(now.getTime() - 10 * 60000).toISOString(),
+        status: "parked",
+      },
+    ],
+    history: [],
+    exceptions: [],
+    todayDateKey: todayKey,
+    todayEntries: 2,
+    syncStatus: "disconnected",
+    lastSyncAt: "",
+    lastSyncMessage: "",
+    selectedReportDate: todayKey,
+    selectedReportMonth: monthKey,
+  };
+}
+
+function loadStateFromStorage() {
+  const seed = buildSeededInitialState();
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
+      return seed;
+    }
+    const parsed = JSON.parse(raw);
+    const now = new Date();
+    const todayKey = getLocalDateKey(now);
+    const sameDay = parsed.todayDateKey === todayKey;
+
+    return {
+      settings: normalizePricingSettings({ ...DEFAULT_SETTINGS, ...(parsed.settings || {}) }),
+      activeCars: Array.isArray(parsed.activeCars) ? parsed.activeCars : [],
+      history: Array.isArray(parsed.history) ? parsed.history : [],
+      exceptions: Array.isArray(parsed.exceptions) ? parsed.exceptions : [],
+      todayDateKey: todayKey,
+      todayEntries: sameDay ? Math.max(0, Number(parsed.todayEntries) || 0) : 0,
+      syncStatus: parsed.syncStatus || "disconnected",
+      lastSyncAt: typeof parsed.lastSyncAt === "string" ? parsed.lastSyncAt : "",
+      lastSyncMessage: typeof parsed.lastSyncMessage === "string" ? parsed.lastSyncMessage : "",
+      selectedReportDate: parsed.selectedReportDate || todayKey,
+      selectedReportMonth: parsed.selectedReportMonth || getLocalMonthKey(now),
+    };
+  } catch (err) {
+    console.error("Failed loading state from localStorage:", err);
+    return seed;
   }
-  const next = candidates.filter((t) => t > timeMs).sort((a, b) => a - b)[0];
-  return next || timeMs + DAY_MS;
 }
 
-function tierCost(minutes, bucket, settings) {
-  if (minutes <= 0) return 0;
-  const billable = Math.ceil(minutes);
-  const first = Number(settings[`${bucket}_first_60`]) || 0;
-  const perMinute = Number(settings[`${bucket}_per_minute`]) || 0;
-  const max = Number(settings[`${bucket}_max`]) || 0;
-  let amount = first + Math.max(0, billable - 60) * perMinute;
-  if (max > 0 && amount > max) amount = max;
-  return amount;
-}
-
-function calculateCost(entryTime, exitTime, settings = DEFAULT_SETTINGS) {
-  const s = { ...DEFAULT_SETTINGS, ...(settings || {}) };
-  const entry = new Date(entryTime).getTime();
-  const exit = Math.max(entry + 60000, new Date(exitTime).getTime());
-  const dayStart = parseClock(s.day_start, 420);
-  const dayEnd = parseClock(s.day_end, 1140);
-
-  const minutesByBucket = { day: 0, night: 0 };
-  const amountByBucket = { day: 0, night: 0 };
-
-  let cursor = entry;
-  let guard = 0;
-  while (cursor < exit && guard < 500) {
-    guard += 1;
-    const boundary = Math.min(nextBoundary(cursor, dayStart, dayEnd), exit);
-    const bucket = bucketFor(cursor, dayStart, dayEnd);
-    const minutes = (boundary - cursor) / 60000;
-    minutesByBucket[bucket] += minutes;
-    amountByBucket[bucket] += tierCost(minutes, bucket, s);
-    cursor = boundary;
-  }
-
-  const elapsedMinutes = (exit - entry) / 60000;
-  const minutes = Math.max(1, Math.round(elapsedMinutes));
-  const freeMinutes = Math.max(0, Number(s.free_minutes) || 0);
-
-  if (freeMinutes > 0 && elapsedMinutes <= freeMinutes) {
-    return { minutes, amount: 0, breakdown: [], freeMinutes, isFree: true };
-  }
-
-  const breakdown = ["day", "night"]
-    .filter((key) => minutesByBucket[key] > 0)
-    .map((key) => {
-      const bucketMinutes = Math.max(1, Math.ceil(minutesByBucket[key]));
-      return {
-        key,
-        label: key === "day" ? "תעריף יום" : "תעריף לילה",
-        minutes: bucketMinutes,
-        extraMinutes: Math.max(0, bucketMinutes - 60),
-        amount: round2(amountByBucket[key]),
-      };
-    });
-
-  const amount = round2(breakdown.reduce((sum, part) => sum + part.amount, 0));
-  return { minutes, amount, breakdown, freeMinutes, isFree: false };
-}
-
-function normalizePlate(value) {
-  return String(value || "")
-    .replace(/[^0-9a-zA-Z\u05d0-\u05ea]/g, "")
+function normalizePlate(raw) {
+  return String(raw || "")
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06f0-\u06f9]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[^0-9A-Za-z\u0590-\u05FF]/g, "")
+    .trim()
     .toUpperCase();
 }
 
-function formatPlate(value) {
-  const raw = normalizePlate(value);
-  if (/^\d{7}$/.test(raw)) return `${raw.slice(0, 2)}-${raw.slice(2, 5)}-${raw.slice(5)}`;
-  if (/^\d{8}$/.test(raw)) return `${raw.slice(0, 3)}-${raw.slice(3, 5)}-${raw.slice(5)}`;
-  return raw;
+function formatCurrency(val) {
+  const rounded = Math.round((Number(val) || 0) * 100) / 100;
+  const formatted = rounded.toLocaleString("he-IL", {
+    minimumFractionDigits: Number.isInteger(rounded) ? 0 : 2,
+    maximumFractionDigits: 2,
+  });
+  return `${formatted} ₪`;
 }
 
-function money(value) {
-  const n = round2(value);
-  return `${CURRENCY}${n.toLocaleString("he-IL", { maximumFractionDigits: 2 })}`;
+function formatTimeShort(isoOrDate) {
+  const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" });
 }
 
-function minutesBetween(from, to) {
-  return Math.max(0, Math.floor((new Date(to).getTime() - new Date(from).getTime()) / 60000));
-}
-
-function durationLabel(minutes) {
-  const total = Math.max(0, Math.round(Number(minutes) || 0));
-  const days = Math.floor(total / 1440);
-  const hours = Math.floor((total % 1440) / 60);
-  const mins = total % 60;
-  const parts = [];
-  if (days) parts.push(`${days} ימים`);
-  if (hours) parts.push(`${hours} ש׳`);
-  parts.push(`${mins} ד׳`);
-  return parts.join(" ");
-}
-
-function shortDuration(minutes) {
-  const total = Math.max(0, Math.round(Number(minutes) || 0));
-  const hours = Math.floor(total / 60);
-  const mins = total % 60;
-  if (hours && mins) return `${hours} ש׳ ${mins} ד׳`;
-  if (hours) return `${hours} ש׳`;
-  return `${mins} ד׳`;
-}
-
-function timeLabel(iso) {
-  if (!iso) return "—";
-  return new Date(iso).toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" });
-}
-
-function dateTimeLabel(iso) {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  return `${d.toLocaleDateString("he-IL", { day: "2-digit", month: "2-digit" })} · ${d.toLocaleTimeString("he-IL", {
+function formatDateTimeFull(isoOrDate) {
+  const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  if (Number.isNaN(d.getTime())) return "—";
+  return `${d.toLocaleDateString("he-IL")} ${d.toLocaleTimeString("he-IL", {
     hour: "2-digit",
     minute: "2-digit",
   })}`;
 }
 
-const STORAGE_KEYS = {
-  sessions: "park_standalone_sessions_v2",
-  settings: "park_standalone_settings_v2",
-  manager: "park_standalone_manager_v2",
-  lastMonthlySentMonth: "last_monthly_report_month",
-  lastDailySentDate: "last_daily_report_date",
-};
-
-function getCalendarDayKey(dateObj = new Date()) {
-  const y = dateObj.getFullYear();
-  const m = String(dateObj.getMonth() + 1).padStart(2, "0");
-  const d = String(dateObj.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
+function formatDurationMinutes(minsInput) {
+  const mins = Math.max(0, Math.round(Number(minsInput) || 0));
+  const hours = Math.floor(mins / 60);
+  const rem = mins % 60;
+  if (hours === 0) return `${rem} דקות`;
+  if (rem === 0) return `${hours} שעות`;
+  return `${hours} שעות ו-${rem} דקות`;
 }
 
-function computeWindowMetrics(sessions, startDate, endDate, capacity) {
-  const startMs = startDate.getTime();
-  const endMs = endDate.getTime();
-  const windowMinutes = Math.max(1, (endMs - startMs) / 60000);
-  const safeCapacity = Math.max(1, Number(capacity) || 1);
-
-  let totalOccupiedMinutes = 0;
-  let revenue = 0;
-  let completedCount = 0;
-
-  for (const s of sessions) {
-    const entryMs = new Date(s.entry_time).getTime();
-    const exitMs = s.exit_time ? new Date(s.exit_time).getTime() : Date.now();
-
-    const overlapStart = Math.max(entryMs, startMs);
-    const overlapEnd = Math.min(exitMs, endMs);
-    if (overlapEnd > overlapStart) {
-      totalOccupiedMinutes += (overlapEnd - overlapStart) / 60000;
-    }
-
-    if (s.status === "completed" && s.exit_time) {
-      const exMs = new Date(s.exit_time).getTime();
-      if (exMs >= startMs && exMs <= endMs) {
-        revenue += Number(s.amount) || 0;
-        completedCount += 1;
-      }
-    }
+function parseMinutesOfDay(hhmm, fallbackMinutes) {
+  const parts = String(hhmm || "").split(":");
+  if (parts.length !== 2) return fallbackMinutes;
+  const h = Number(parts[0]);
+  const m = Number(parts[1]);
+  if (!Number.isFinite(h) || !Number.isFinite(m) || h < 0 || h > 23 || m < 0 || m > 59) {
+    return fallbackMinutes;
   }
-
-  const rawOccupancy = (totalOccupiedMinutes / (safeCapacity * windowMinutes)) * 100;
-  const avgOccupancyPct = Math.min(100, Math.round(rawOccupancy * 10) / 10);
-
-  return {
-    revenue: round2(revenue),
-    completedCount,
-    avgOccupancyPct,
-    capacity: safeCapacity,
-  };
+  return h * 60 + m;
 }
 
-function buildCalendarReports(sessions, settings, lastMonthlySentMonth) {
-  const now = new Date();
-  const yesterdayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 0, 0, 0, 0);
-  const yesterdayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 23, 59, 59, 999);
-  const dailyMetrics = computeWindowMetrics(sessions, yesterdayStart, yesterdayEnd, settings.capacity);
-  const yesterdayLabel = yesterdayStart.toLocaleDateString("he-IL", {
-    weekday: "long",
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-  });
+function isDaytimeAtMinute(dateObj, settings) {
+  const minOfDay = dateObj.getHours() * 60 + dateObj.getMinutes();
+  const dayStart = parseMinutesOfDay(settings.dayStart ?? settings.day_start, 7 * 60);
+  const dayEnd = parseMinutesOfDay(settings.dayEnd ?? settings.day_end, 19 * 60);
 
-  const prevMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0, 0);
-  const prevMonthEnd = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
-  const prevMonthKey = `${prevMonthStart.getFullYear()}-${String(prevMonthStart.getMonth() + 1).padStart(2, "0")}`;
-  const prevMonthName = prevMonthStart.toLocaleDateString("he-IL", { month: "long", year: "numeric" });
-
-  const alreadySentPrevMonth = lastMonthlySentMonth === prevMonthKey;
-  const includeMonthly = !alreadySentPrevMonth;
-  const monthlyMetrics = computeWindowMetrics(sessions, prevMonthStart, prevMonthEnd, settings.capacity);
-
-  const lotTitle = settings.lot_name || "החניון שלי";
-  const lines = [
-    `שלום,`,
-    `מצורף סיכום פעילות עבור ${lotTitle}:`,
-    ``,
-    `==============================`,
-    `דוח יומי — ${yesterdayLabel}`,
-    `==============================`,
-    `• סך הכנסות (חניות שנסגרו): ${money(dailyMetrics.revenue)}`,
-    `• כמות רכבים שיצאו: ${dailyMetrics.completedCount}`,
-    `• תפוסה ממוצעת בחניון: ${dailyMetrics.avgOccupancyPct}% (מתוך ${dailyMetrics.capacity} מקומות)`,
-  ];
-
-  if (includeMonthly) {
-    lines.push(
-      ``,
-      `==============================`,
-      `דוח חודשי מסכם — ${prevMonthName}`,
-      `==============================`,
-      `• סך הכנסות חודשיות: ${money(monthlyMetrics.revenue)}`,
-      `• סך חניות שהסתיימו: ${monthlyMetrics.completedCount}`,
-      `• תפוסה חודשית ממוצעת: ${monthlyMetrics.avgOccupancyPct}% (מתוך ${monthlyMetrics.capacity} מקומות)`
-    );
+  if (dayStart === dayEnd) return true;
+  if (dayStart < dayEnd) {
+    return minOfDay >= dayStart && minOfDay < dayEnd;
   }
-
-  lines.push(``, `נשלח ממערכת ניהול החניון.`);
-
-  const subject = includeMonthly
-    ? `דוח חניון יומי (${yesterdayStart.toLocaleDateString("he-IL")}) + סיכום חודשי (${prevMonthName}) - ${lotTitle}`
-    : `דוח חניון יומי (${yesterdayStart.toLocaleDateString("he-IL")}) - ${lotTitle}`;
-
-  return {
-    yesterdayLabel,
-    dailyMetrics,
-    includeMonthly,
-    prevMonthKey,
-    prevMonthName,
-    alreadySentPrevMonth,
-    monthlyMetrics,
-    subject,
-    body: lines.join("\n"),
-  };
+  return minOfDay >= dayStart || minOfDay < dayEnd;
 }
 
-function createSeedSessions(settings) {
-  const now = new Date();
-  const list = [];
+function scoreBlock(minutesInBlock, period, settings) {
+  const norm = normalizePricingSettings(settings);
+  const firstHourMinuteRate = period === "day" ? norm.dayFirstHourMinuteRate : norm.nightFirstHourMinuteRate;
+  const extraRatePerMinute = period === "day" ? norm.dayExtraMinuteRate : norm.nightExtraMinuteRate;
+  const cap = period === "day" ? norm.dayMaxCap : norm.nightMaxCap;
 
-  const parkedPlates = ["12345678", "5432198", "87654321"];
-  const minsAgo = [35, 115, 240];
-  parkedPlates.forEach((p, idx) => {
-    const entry = new Date(now.getTime() - minsAgo[idx] * 60000);
-    list.push({
-      id: `seed-parked-${idx}-${Date.now()}`,
-      vehicle_number: formatPlate(p),
-      plate_key: p,
-      entry_time: entry.toISOString(),
-      exit_time: null,
-      duration_minutes: 0,
-      amount: 0,
-      status: "parked",
-    });
-  });
-
-  const todayPlates = ["33445566", "7788990"];
-  todayPlates.forEach((p, idx) => {
-    const exit = new Date(now.getTime() - (idx + 1) * 45 * 60000);
-    const entry = new Date(exit.getTime() - (90 + idx * 50) * 60000);
-    const cost = calculateCost(entry, exit, settings);
-    list.push({
-      id: `seed-today-${idx}-${Date.now()}`,
-      vehicle_number: formatPlate(p),
-      plate_key: p,
-      entry_time: entry.toISOString(),
-      exit_time: exit.toISOString(),
-      duration_minutes: cost.minutes,
-      amount: cost.amount,
-      status: "completed",
-    });
-  });
-
-  for (let i = 0; i < 6; i += 1) {
-    const entry = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 8 + i * 2, 15, 0);
-    const duration = 75 + i * 35;
-    const exit = new Date(entry.getTime() + duration * 60000);
-    const cost = calculateCost(entry, exit, settings);
-    const plate = `${21000000 + i * 111111}`;
-    list.push({
-      id: `seed-yesterday-${i}-${Date.now()}`,
-      vehicle_number: formatPlate(plate),
-      plate_key: plate,
-      entry_time: entry.toISOString(),
-      exit_time: exit.toISOString(),
-      duration_minutes: cost.minutes,
-      amount: cost.amount,
-      status: "completed",
-    });
-  }
-
-  for (let i = 0; i < 14; i += 1) {
-    const dayOfPrevMonth = Math.min(27, 2 + i * 2);
-    const entry = new Date(now.getFullYear(), now.getMonth() - 1, dayOfPrevMonth, 9 + (i % 8), 0, 0);
-    const duration = 110 + (i % 5) * 45;
-    const exit = new Date(entry.getTime() + duration * 60000);
-    const cost = calculateCost(entry, exit, settings);
-    const plate = `${61000000 + i * 123456}`;
-    list.push({
-      id: `seed-prevmonth-${i}-${Date.now()}`,
-      vehicle_number: formatPlate(plate),
-      plate_key: plate,
-      entry_time: entry.toISOString(),
-      exit_time: exit.toISOString(),
-      duration_minutes: cost.minutes,
-      amount: cost.amount,
-      status: "completed",
-    });
-  }
-
-  return list;
-}
-
-function CostBreakdown({ parts }) {
-  return (
-    <div className="space-y-2">
-      {parts.map((part) => (
-        <div
-          key={part.key}
-          className="flex items-start justify-between gap-3 border-b border-stone-200/80 pb-2 text-sm last:border-0 last:pb-0"
-        >
-          <span className="text-stone-600">
-            {part.label} · {shortDuration(part.minutes)}
-            {part.extraMinutes > 0 ? (
-              <span className="mt-0.5 block text-[11px] text-stone-400">
-                60 דק׳ ראשונות ועוד {part.extraMinutes} דק׳
-              </span>
-            ) : null}
-          </span>
-          <span className="font-mono font-semibold text-stone-900">{money(part.amount)}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function StatCard({ label, value, hint, tone = "default" }) {
-  return (
-    <div className="rounded-2xl border border-stone-200/90 bg-white px-4 py-4 shadow-2xs sm:px-5">
-      <p className="text-[11px] font-medium tracking-wide text-stone-500">{label}</p>
-      <p
-        className={`mt-2 font-mono text-2xl font-bold leading-none tracking-tight sm:text-[28px] ${
-          tone === "accent" ? "text-emerald-800" : "text-stone-900"
-        }`}
-      >
-        {value}
-      </p>
-      {hint ? <p className="mt-2 text-xs leading-tight text-stone-500">{hint}</p> : null}
-    </div>
-  );
-}
-
-function ActionPanel({
-  tone = "entry",
-  icon: Icon,
-  title,
-  subtitle,
-  value,
-  onChange,
-  onSubmit,
-  buttonLabel,
-  placeholder = "123-45-678",
-  error = "",
-}) {
-  const isEntry = tone === "entry";
-  return (
-    <form
-      onSubmit={onSubmit}
-      className="flex flex-col rounded-3xl border border-stone-200/90 bg-white p-6 shadow-[0_1px_2px_rgba(16,24,20,0.04),0_18px_40px_-32px_rgba(16,24,20,0.28)] sm:p-7"
-    >
-      <div className="flex items-start gap-3">
-        <span
-          className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl ${
-            isEntry ? "bg-emerald-900/10 text-emerald-900" : "bg-amber-500/15 text-amber-900"
-          }`}
-        >
-          <Icon className="h-5 w-5" strokeWidth={1.9} />
-        </span>
-        <div>
-          <h2 className="text-lg font-bold leading-tight text-stone-900">{title}</h2>
-          <p className="mt-0.5 text-[13px] leading-snug text-stone-500">{subtitle}</p>
-        </div>
-      </div>
-
-      <label className="mt-6 block text-[11px] font-semibold tracking-wider text-stone-500">מספר רכב</label>
-      <input
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={placeholder}
-        dir="ltr"
-        inputMode="text"
-        autoComplete="off"
-        className="mt-2 w-full rounded-xl border border-stone-300 bg-stone-50/60 px-4 py-3.5 text-center font-mono text-xl font-bold tracking-wider text-stone-900 outline-none transition-all placeholder:text-stone-300 focus:border-emerald-800 focus:bg-white focus:ring-4 focus:ring-emerald-900/10"
-      />
-
-      <div className="mt-2 min-h-[18px]">
-        {error ? <p className="text-xs font-medium text-red-600">{error}</p> : null}
-      </div>
-
-      <button
-        type="submit"
-        className={`mt-2 flex w-full items-center justify-center gap-2 rounded-xl px-5 py-3.5 text-sm font-semibold transition-colors active:scale-[0.99] ${
-          isEntry
-            ? "bg-emerald-900 text-white hover:bg-emerald-800"
-            : "bg-stone-900 text-white hover:bg-stone-800"
-        }`}
-      >
-        {buttonLabel}
-        <ArrowLeft className="h-4 w-4" strokeWidth={2} />
-      </button>
-    </form>
-  );
-}
-
-function ExitDialog({ preview, onClose, onConfirm }) {
-  if (!preview) return null;
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-md rounded-3xl border border-stone-200 bg-white p-6 shadow-2xl">
-        <div className="flex items-start justify-between">
-          <div>
-            <h3 className="text-xl font-bold text-stone-900">סיכום חנייה</h3>
-            <p className="mt-0.5 text-xs text-stone-500">בדוק את הפרטים ואשר את שחרור הרכב מהחניון.</p>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700"
-          >
-            <X className="h-5 w-5" />
-          </button>
-        </div>
-
-        <div className="mt-4 rounded-2xl bg-stone-100/80 px-4 py-3 text-sm">
-          <div className="flex items-center justify-between border-b border-stone-200/80 py-2">
-            <span className="text-stone-500">מספר רכב</span>
-            <span dir="ltr" className="font-mono font-bold text-stone-900">
-              {preview.session.vehicle_number}
-            </span>
-          </div>
-          <div className="flex items-center justify-between border-b border-stone-200/80 py-2">
-            <span className="text-stone-500">שעת כניסה</span>
-            <span className="font-mono font-medium text-stone-900">{timeLabel(preview.session.entry_time)}</span>
-          </div>
-          <div className="flex items-center justify-between border-b border-stone-200/80 py-2">
-            <span className="text-stone-500">שעת יציאה</span>
-            <span className="font-mono font-medium text-stone-900">{timeLabel(preview.exitTime)}</span>
-          </div>
-          <div className="flex items-center justify-between py-2">
-            <span className="text-stone-500">משך חנייה</span>
-            <span className="font-mono font-medium text-stone-900">{durationLabel(preview.cost.minutes)}</span>
-          </div>
-        </div>
-
-        <div className="mt-3 rounded-2xl border border-stone-200 px-4 py-3">
-          {preview.cost.isFree ? (
-            <p className="text-sm text-emerald-800">
-              החנייה בתוך זמן החינם (עד {preview.cost.freeMinutes} דק׳) — ללא חיוב
-            </p>
-          ) : (
-            <CostBreakdown parts={preview.cost.breakdown} />
-          )}
-        </div>
-
-        <div className="mt-3 flex items-end justify-between rounded-2xl bg-emerald-900 px-5 py-4 text-white">
-          <span className="text-xs font-medium tracking-wider opacity-85">לתשלום</span>
-          <span className="font-mono text-3xl font-bold">{money(preview.cost.amount)}</span>
-        </div>
-
-        <button
-          type="button"
-          onClick={onConfirm}
-          className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-stone-900 px-5 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-stone-800"
-        >
-          שחרור הרכב
-          <Check className="h-4 w-4" strokeWidth={2.2} />
-        </button>
-        <button
-          type="button"
-          onClick={onClose}
-          className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-xl px-5 py-2.5 text-xs font-medium text-stone-500 hover:text-stone-900"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          חזרה לחניון
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function ManagerUnlockDialog({ open, onClose, expectedPin, onSuccess }) {
-  const [pin, setPin] = useState("");
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    if (open) {
-      setPin("");
-      setError("");
-    }
-  }, [open]);
-
-  if (!open) return null;
-
-  function handleSubmit(e) {
-    e.preventDefault();
-    if (!pin.trim()) {
-      setError("יש להזין סיסמה");
-      return;
-    }
-    if (String(pin).trim() !== String(expectedPin).trim()) {
-      setError("סיסמת מנהל שגויה");
-      return;
-    }
-    onSuccess();
-  }
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-sm rounded-3xl border border-stone-200 bg-white p-6 shadow-2xl">
-        <div className="flex items-start justify-between">
-          <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-emerald-900/10 text-emerald-900">
-            <KeyRound className="h-5 w-5" strokeWidth={1.9} />
-          </span>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700"
-          >
-            <X className="h-5 w-5" />
-          </button>
-        </div>
-
-        <h3 className="mt-3 text-lg font-bold text-stone-900">גישת מנהל</h3>
-        <p className="mt-1 text-xs leading-relaxed text-stone-500">
-          זוהה מספר הרכב של המנהל. הזן סיסמה כדי לפתוח את ניהול המחירון, ההגדרות והדוחות.
-        </p>
-
-        <form onSubmit={handleSubmit} className="mt-4">
-          <label className="block text-[11px] font-semibold tracking-wider text-stone-500">סיסמת מנהל</label>
-          <input
-            type="password"
-            value={pin}
-            onChange={(e) => {
-              setPin(e.target.value);
-              setError("");
-            }}
-            autoFocus
-            inputMode="numeric"
-            placeholder="••••"
-            className="mt-2 w-full rounded-xl border border-stone-300 bg-stone-50 px-4 py-3 text-center font-mono text-xl tracking-[0.35em] text-stone-900 outline-none focus:border-emerald-800 focus:bg-white focus:ring-4 focus:ring-emerald-900/10"
-          />
-
-          <div className="mt-2 min-h-[18px]">
-            {error ? <p className="text-xs font-medium text-red-600">{error}</p> : null}
-          </div>
-
-          <button
-            type="submit"
-            className="mt-2 w-full rounded-xl bg-emerald-900 px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-emerald-800"
-          >
-            פתיחת אזור מנהל
-          </button>
-        </form>
-      </div>
-    </div>
-  );
-}
-
-function SentReportPreviewModal({ reportData, email, onClose, onCopy }) {
-  if (!reportData) return null;
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-lg rounded-3xl border border-stone-200 bg-white p-6 shadow-2xl">
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-emerald-900/10 text-emerald-900">
-              <CheckCircle2 className="h-5 w-5" />
-            </span>
-            <div>
-              <h3 className="text-lg font-bold text-stone-900">הדוח הועבר לתוכנת המייל וננעל להיום</h3>
-              <p className="text-xs text-stone-500">נמען: {email}</p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700"
-          >
-            <X className="h-5 w-5" />
-          </button>
-        </div>
-
-        <div className="mt-4 rounded-2xl border border-stone-200 bg-stone-50 p-3.5 text-xs">
-          <p className="font-semibold text-stone-700">נושא: {reportData.subject}</p>
-          <pre className="mt-2 max-h-60 overflow-y-auto whitespace-pre-wrap border-t border-stone-200 pt-2 font-sans leading-relaxed text-stone-800">
-            {reportData.body}
-          </pre>
-        </div>
-
-        <div className="mt-4 flex items-center justify-end gap-2">
-          <button
-            type="button"
-            onClick={onCopy}
-            className="flex items-center gap-1.5 rounded-xl border border-stone-300 px-4 py-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
-          >
-            <Copy className="h-3.5 w-3.5" />
-            העתק תוכן דוח
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-xl bg-stone-900 px-5 py-2.5 text-xs font-semibold text-white hover:bg-stone-800"
-          >
-            סגור
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-export default function App() {
-  const [settings, setSettings] = useState(() => ({
-    ...DEFAULT_SETTINGS,
-    ...readStorageSync(STORAGE_KEYS.settings, {}),
-  }));
-  const [managerAccess, setManagerAccess] = useState(() => ({
-    ...DEFAULT_MANAGER,
-    ...readStorageSync(STORAGE_KEYS.manager, {}),
-  }));
-  const [sessions, setSessions] = useState(() => {
-    const existing = readStorageSync(STORAGE_KEYS.sessions, null);
-    if (Array.isArray(existing)) return existing;
-    if (!ENABLE_DEMO_SEED) {
-      writeStorageDurable(STORAGE_KEYS.sessions, []);
-      return [];
-    }
-    const seeded = createSeedSessions(DEFAULT_SETTINGS);
-    writeStorageDurable(STORAGE_KEYS.sessions, seeded);
-    return seeded;
-  });
-  const [lastMonthlySentMonth, setLastMonthlySentMonth] = useState(() =>
-    readStorageSync(STORAGE_KEYS.lastMonthlySentMonth, "")
-  );
-  const [lastDailySentDate, setLastDailySentDate] = useState(() =>
-    readStorageSync(STORAGE_KEYS.lastDailySentDate, "")
-  );
-
-  useEffect(() => {
-    let active = true;
-    hydrateFromNative(Object.values(STORAGE_KEYS)).then((data) => {
-      if (!active || !Object.keys(data).length) return;
-      if (data[STORAGE_KEYS.settings]) {
-        setSettings((prev) => ({ ...DEFAULT_SETTINGS, ...prev, ...data[STORAGE_KEYS.settings] }));
-      }
-      if (data[STORAGE_KEYS.manager]) {
-        setManagerAccess((prev) => ({ ...DEFAULT_MANAGER, ...prev, ...data[STORAGE_KEYS.manager] }));
-      }
-      if (Array.isArray(data[STORAGE_KEYS.sessions])) {
-        setSessions(data[STORAGE_KEYS.sessions]);
-      }
-      if (typeof data[STORAGE_KEYS.lastMonthlySentMonth] === "string") {
-        setLastMonthlySentMonth(data[STORAGE_KEYS.lastMonthlySentMonth]);
-      }
-      if (typeof data[STORAGE_KEYS.lastDailySentDate] === "string") {
-        setLastDailySentDate(data[STORAGE_KEYS.lastDailySentDate]);
-      }
-    });
-    return () => {
-      active = false;
+  if (minutesInBlock <= 0) {
+    return {
+      charge: 0,
+      first60Minutes: 0,
+      firstHourMinuteRate,
+      extraMinutes: 0,
+      extraRatePerMinute,
+      cap,
+      capped: false,
     };
-  }, []);
+  }
 
-  const [tab, setTab] = useState("dashboard");
-  const [managerUnlocked, setManagerUnlocked] = useState(false);
+  const first60Minutes = Math.min(60, minutesInBlock);
+  const extraMinutes = Math.max(0, minutesInBlock - 60);
+  const rawCharge = first60Minutes * firstHourMinuteRate + extraMinutes * extraRatePerMinute;
+  const capped = cap > 0 && rawCharge > cap;
+  const finalVal = cap > 0 ? Math.min(rawCharge, cap) : rawCharge;
+  const roundedCharge = Math.round(finalVal * 100) / 100;
+
+  return {
+    charge: roundedCharge,
+    first60Minutes,
+    firstHourMinuteRate,
+    extraMinutes,
+    extraRatePerMinute,
+    cap,
+    capped,
+  };
+}
+
+function calculateParkingCost(entryIso, exitIso, settingsOverride) {
+  const settings = normalizePricingSettings(settingsOverride);
+  const start = new Date(entryIso);
+  const end = new Date(exitIso);
+  const freeMins = Math.max(0, Number(settings.freeMinutes ?? settings.free_minutes) || 0);
+
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) {
+    return {
+      amount: 0,
+      totalMinutes: 0,
+      billableMinutes: 0,
+      isFreeShortStay: true,
+      blocks: [],
+      note: "משך חנייה 0 דקות",
+    };
+  }
+
+  const elapsedMinutes = Math.max(1, Math.ceil((end.getTime() - start.getTime()) / 60000));
+
+  if (elapsedMinutes <= freeMins) {
+    return {
+      amount: 0,
+      totalMinutes: elapsedMinutes,
+      billableMinutes: 0,
+      isFreeShortStay: true,
+      blocks: [],
+      note: `חנייה קצרה חינם (עד ${freeMins} דקות)`,
+    };
+  }
+
+  const blocks = [];
+  let activeBlock = null;
+
+  for (let i = 0; i < elapsedMinutes; i++) {
+    const tick = new Date(start.getTime() + i * 60000);
+    const period = isDaytimeAtMinute(tick, settings) ? "day" : "night";
+
+    if (!activeBlock || activeBlock.period !== period) {
+      if (activeBlock) blocks.push(activeBlock);
+      activeBlock = {
+        period,
+        periodLabel: period === "day" ? "בלוק יום" : "בלוק לילה",
+        startDate: tick,
+        endDate: new Date(tick.getTime() + 60000),
+        minutes: 1,
+      };
+    } else {
+      activeBlock.minutes += 1;
+      activeBlock.endDate = new Date(tick.getTime() + 60000);
+    }
+  }
+  if (activeBlock) blocks.push(activeBlock);
+
+  let cumulativeAmount = 0;
+  const detailedBlocks = blocks.map((blk, index) => {
+    const scored = scoreBlock(blk.minutes, blk.period, settings);
+    cumulativeAmount = Math.round((cumulativeAmount + scored.charge) * 100) / 100;
+
+    return {
+      blockIndex: index + 1,
+      period: blk.period,
+      periodLabel: blk.periodLabel,
+      fromLabel: formatDateTimeFull(blk.startDate),
+      toLabel: formatDateTimeFull(blk.endDate),
+      minutes: blk.minutes,
+      first60Minutes: scored.first60Minutes,
+      firstHourMinuteRate: scored.firstHourMinuteRate,
+      extraMinutes: scored.extraMinutes,
+      extraRatePerMinute: scored.extraRatePerMinute,
+      cap: scored.cap,
+      capped: scored.capped,
+      charge: scored.charge,
+      cumulativeAmount,
+    };
+  });
+
+  return {
+    amount: cumulativeAmount,
+    totalMinutes: elapsedMinutes,
+    billableMinutes: elapsedMinutes,
+    isFreeShortStay: false,
+    blocks: detailedBlocks,
+    note: "",
+  };
+}
+
+function formatExceptionSummaryLine(count, estimatedLoss) {
+  const safeCount = Math.max(0, Number(count) || 0);
+  const safeLoss = Math.round((Number(estimatedLoss) || 0) * 100) / 100;
+  return `${safeCount} רכבים נוכו מהחניון בפתיחת משמרת · הפסד כספי מוערך ${formatCurrency(safeLoss)}`;
+}
+
+export default function ParkingApp() {
+  const [state, setState] = useState(() => loadStateFromStorage());
+  const [isManager, setIsManager] = useState(false);
+  const [activeTab, setActiveTab] = useState("operations");
+  const [historyFilter, setHistoryFilter] = useState("all");
+  const [nowTick, setNowTick] = useState(() => new Date());
+
+  // טפסי כניסה ויציאה
+  const [plateInput, setPlateInput] = useState("");
+  const [plateEntryError, setPlateEntryError] = useState("");
+  const [exitLookupInput, setExitLookupInput] = useState("");
+  const [exitLookupFeedback, setExitLookupFeedback] = useState("");
+
+  // חלונית PIN למנהל
   const [pinModalOpen, setPinModalOpen] = useState(false);
+  const [pinInput, setPinInput] = useState("");
+  const [pinErrorMsg, setPinErrorMsg] = useState("");
 
-  const [entryPlate, setEntryPlate] = useState("");
-  const [exitPlate, setExitPlate] = useState("");
-  const [entryError, setEntryError] = useState("");
-  const [exitError, setExitError] = useState("");
-  const [exitPreview, setExitPreview] = useState(null);
+  // חלונית פירוט חיוב וניקוי חניון
+  const [breakdownCarId, setBreakdownCarId] = useState(null);
+  const [cleanupModalOpen, setCleanupModalOpen] = useState(false);
 
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  const [toastMsg, setToastMsg] = useState(null);
-  const [lastSentReportModal, setLastSentReportModal] = useState(null);
+  // טופס הגדרות מחירון וחיבור Google Sheets
+  const [settingsForm, setSettingsForm] = useState(() => normalizePricingSettings(loadStateFromStorage().settings));
+  const [sheetsLogs, setSheetsLogs] = useState([
+    `[${new Date().toLocaleTimeString("he-IL")}] מוכן לבדיקת חיבור או סנכרון מצב (syncState).`,
+  ]);
 
-  const [mgrForm, setMgrForm] = useState(settings);
-  const [secretPlateInput, setSecretPlateInput] = useState(formatPlate(managerAccess.secret_plate));
-  const [currentPinInput, setCurrentPinInput] = useState("");
-  const [newPinInput, setNewPinInput] = useState("");
+  // סימולטור מחירון
+  const [simEntryVal, setSimEntryVal] = useState(() =>
+    toDateTimeLocalValue(new Date(Date.now() - 90 * 60000))
+  );
+  const [simExitVal, setSimExitVal] = useState(() => toDateTimeLocalValue(new Date()));
 
-  const [historySearch, setHistorySearch] = useState("");
-  const [simDuration, setSimDuration] = useState(160);
+  // הודעת Toast צפה
+  const [toast, setToast] = useState({ visible: false, message: "", isError: false });
+  const toastTimerRef = useRef(null);
 
-  const showToast = useCallback((text, type = "success") => {
-    setToastMsg({ text, type, id: Date.now() });
+  const showToast = (message, isError = false) => {
+    setToast({ visible: true, message, isError });
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setToast((prev) => ({ ...prev, visible: false }));
+    }, 3600);
+  };
+
+  const appendSheetsLog = (message) => {
+    const stamp = new Date().toLocaleTimeString("he-IL");
+    setSheetsLogs((prev) => [`[${stamp}] ${message}`, ...prev]);
+  };
+
+  // שמירה אוטומטית ל-localStorage בכל שינוי ב-state
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch (err) {
+      console.error("Failed saving state:", err);
+    }
+  }, [state]);
+
+  // עדכון שעון וזמן שהייה כל 15 שניות
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setNowTick(new Date());
+    }, 15000);
+    return () => clearInterval(interval);
   }, []);
 
-  useEffect(() => {
-    if (!toastMsg) return;
-    const t = setTimeout(() => setToastMsg(null), 3800);
-    return () => clearTimeout(t);
-  }, [toastMsg]);
+  const copyTextToClipboard = (text) => {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(
+          () => showToast("הדוח הועתק ללוח"),
+          () => fallbackCopy(text)
+        );
+      } else {
+        fallbackCopy(text);
+      }
+    } catch {
+      fallbackCopy(text);
+    }
+  };
 
-  useEffect(() => {
-    const timer = setInterval(() => setNowMs(Date.now()), 15000);
-    return () => clearInterval(timer);
-  }, []);
+  const fallbackCopy = (text) => {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      showToast("הדוח הועתק ללוח");
+    } catch {
+      showToast("לא ניתן להעתיק אוטומטית", true);
+    }
+  };
 
-  useEffect(() => {
-    setMgrForm(settings);
-  }, [settings]);
+  // ==========================================================================
+  // סנכרון מול Google Sheets (GET & POST syncState)
+  // ==========================================================================
+  const testSheetsConnectionGet = async (options = {}, overrideConfig = null) => {
+    const fromSave = Boolean(options && options.fromSave);
+    const url = String(overrideConfig?.sheets_url ?? state.settings.sheets_url ?? "").trim();
+    const password = String(overrideConfig?.sheets_password ?? state.settings.sheets_password ?? "").trim();
 
-  useEffect(() => {
-    setSecretPlateInput(formatPlate(managerAccess.secret_plate));
-  }, [managerAccess]);
+    if (!url) {
+      setState((prev) => ({
+        ...prev,
+        syncStatus: "disconnected",
+        lastSyncMessage: "לא מוגדר URL של Google Sheets. מצב מקומי (localStorage) פעיל.",
+      }));
+      appendSheetsLog("לא מוגדר URL ל-Google Sheets — מצב localStorage פעיל.");
+      showToast(fromSave ? "החיבור נכשל — לא הוזנה כתובת URL" : "לא הוזנה כתובת URL ל-Google Sheets", true);
+      return false;
+    }
 
-  const parkedVehicles = useMemo(
-    () =>
-      sessions
-        .filter((s) => s.status === "parked")
-        .sort((a, b) => new Date(b.entry_time).getTime() - new Date(a.entry_time).getTime()),
-    [sessions]
-  );
+    let targetUrl = url;
+    try {
+      const parsedUrl = new URL(url);
+      if (password) {
+        parsedUrl.searchParams.set("password", password);
+        parsedUrl.searchParams.set("token", password);
+      }
+      targetUrl = parsedUrl.toString();
+    } catch {
+      setState((prev) => ({
+        ...prev,
+        syncStatus: "fallback",
+        lastSyncMessage: "החיבור נכשל — כתובת ה-URL אינה תקינה.",
+      }));
+      appendSheetsLog("החיבור נכשל — כתובת ה-URL אינה תקינה.");
+      showToast("החיבור נכשל — כתובת ה-URL אינה תקינה", true);
+      return false;
+    }
 
-  const completedSessions = useMemo(
-    () =>
-      sessions
-        .filter((s) => s.status === "completed")
-        .sort((a, b) => new Date(b.exit_time).getTime() - new Date(a.exit_time).getTime()),
-    [sessions]
-  );
+    setState((prev) => ({ ...prev, syncStatus: "syncing" }));
+    appendSheetsLog(`מבצע בדיקת חיבור מול ${url}${password ? " (כולל סיסמת גישה)" : ""}...`);
 
-  const todayStats = useMemo(() => {
-    const start = new Date(nowMs);
-    start.setHours(0, 0, 0, 0);
-    const since = start.getTime();
-    const todayEntries = sessions.filter((s) => new Date(s.entry_time).getTime() >= since).length;
-    const todayRevenue = sessions
-      .filter((s) => s.status === "completed" && s.exit_time && new Date(s.exit_time).getTime() >= since)
-      .reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
-    return { todayEntries, todayRevenue: round2(todayRevenue) };
-  }, [sessions, nowMs]);
+    try {
+      const response = await fetch(targetUrl, { method: "GET", mode: "cors" });
+      const bodyText = await response.text();
 
-  const calendarReport = useMemo(
-    () => buildCalendarReports(sessions, settings, lastMonthlySentMonth),
-    [sessions, settings, lastMonthlySentMonth]
-  );
+      let parsedBody = null;
+      try {
+        parsedBody = JSON.parse(bodyText);
+      } catch {
+        parsedBody = null;
+      }
 
-  const todayCalendarKey = getCalendarDayKey(new Date(nowMs));
-  const isDailyReportSentToday = lastDailySentDate === todayCalendarKey;
+      const hasExplicitError =
+        !response.ok ||
+        (parsedBody &&
+          (parsedBody.ok === false ||
+            parsedBody.success === false ||
+            Boolean(parsedBody.error) ||
+            /unauthorized|invalid|forbidden|wrong/i.test(String(parsedBody.status || parsedBody.message || "")))) ||
+        /unauthorized|invalid\s*(password|token)|forbidden|error/i.test(bodyText);
 
-  function handleVehicleEntry(e) {
-    e.preventDefault();
-    setEntryError("");
-    const key = normalizePlate(entryPlate);
-    if (key.length < 5) {
-      setEntryError("יש להזין מספר רכב תקין (לפחות 5 תווים)");
+      if (hasExplicitError) {
+        setState((prev) => ({
+          ...prev,
+          syncStatus: "fallback",
+          lastSyncMessage: `החיבור נכשל (${response.status}): ${bodyText.slice(0, 180)}`,
+        }));
+        appendSheetsLog(`החיבור נכשל (${response.status}): ${bodyText}`);
+        showToast("החיבור נכשל — בדוק שהלינק והסיסמה נכונים", true);
+        return false;
+      }
+
+      const syncTime = new Date().toISOString();
+      setState((prev) => ({
+        ...prev,
+        syncStatus: "connected",
+        lastSyncAt: syncTime,
+        lastSyncMessage: `חיבור בוצע בהצלחה (${response.status}): ${bodyText.slice(0, 180)}`,
+      }));
+      appendSheetsLog(`תגובת שרת (${response.status}): ${bodyText}`);
+      showToast("חיבור בוצע בהצלחה");
+      return true;
+    } catch (err) {
+      setState((prev) => ({
+        ...prev,
+        syncStatus: "fallback",
+        lastSyncMessage: `החיבור נכשל (${err.message || err}) — ממשיך עם גיבוי localStorage.`,
+      }));
+      appendSheetsLog(`החיבור נכשל (${err.message || err}) — גיבוי localStorage פעיל.`);
+      showToast("החיבור נכשל — בדוק שהלינק והסיסמה נכונים", true);
+      return false;
+    }
+  };
+
+  const saveSheetsConnectionConfig = async () => {
+    if (!isManager) return;
+    const trimmedUrl = String(settingsForm.sheets_url || "").trim();
+    const trimmedPassword = String(settingsForm.sheets_password || "").trim();
+    const nextAutoSync = Boolean(settingsForm.auto_sync);
+    const nextEmail = String(settingsForm.report_email || "").trim();
+
+    setState((prev) => ({
+      ...prev,
+      settings: {
+        ...prev.settings,
+        sheets_url: trimmedUrl,
+        sheets_password: trimmedPassword,
+        auto_sync: nextAutoSync,
+        report_email: nextEmail,
+      },
+    }));
+
+    if (!trimmedUrl) {
+      setState((prev) => ({
+        ...prev,
+        syncStatus: "disconnected",
+        lastSyncMessage: "לא הוגדרה כתובת Google Apps Script — פועל ב-localStorage.",
+      }));
+      showToast("החיבור נכשל — לא הוזנה כתובת URL", true);
       return;
     }
 
-    if (key === normalizePlate(managerAccess.secret_plate)) {
+    await testSheetsConnectionGet(
+      { fromSave: true },
+      { sheets_url: trimmedUrl, sheets_password: trimmedPassword }
+    );
+  };
+
+  const syncStatePost = async (silent = false) => {
+    const url = String(state.settings.sheets_url || "").trim();
+    const password = String(state.settings.sheets_password || "").trim();
+
+    if (!url) {
+      if (!silent) showToast("לא הוגדרה כתובת URL ל-Google Sheets", true);
+      return false;
+    }
+
+    setState((prev) => ({ ...prev, syncStatus: "syncing" }));
+    appendSheetsLog("שולח מצב מלא (POST syncState) ל-Google Sheets...");
+
+    try {
+      const payload = {
+        action: "syncState",
+        password,
+        token: password,
+        syncedAt: new Date().toISOString(),
+        state: {
+          settings: state.settings,
+          activeCars: state.activeCars,
+          history: state.history,
+          exceptions: state.exceptions,
+          todayEntries: state.todayEntries,
+        },
+      };
+
+      const res = await fetch(url, {
+        method: "POST",
+        mode: "cors",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify(payload),
+      });
+
+      const responseText = await res.text();
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+
+      setState((prev) => ({
+        ...prev,
+        syncStatus: "connected",
+        lastSyncAt: new Date().toISOString(),
+        lastSyncMessage: `סנכרון syncState בוצע (${res.status})`,
+      }));
+      appendSheetsLog(`סנכרון syncState הצליח (${res.status}): ${responseText.slice(0, 180)}`);
+      if (!silent) showToast("המצב סונכרן ל-Google Sheets");
+      return true;
+    } catch (err) {
+      setState((prev) => ({
+        ...prev,
+        syncStatus: "fallback",
+        lastSyncMessage: `סנכרון נכשל (${err.message || err})`,
+      }));
+      appendSheetsLog(`סנכרון POST נכשל (${err.message || err}) — נשמר מקומית.`);
+      if (!silent) showToast("סנכרון ל-Google Sheets נכשל — נשמר מקומית", true);
+      return false;
+    }
+  };
+
+  // ==========================================================================
+  // פעולות תפעול וניהול
+  // ==========================================================================
+  const handleEntrySubmit = (e) => {
+    e.preventDefault();
+    setPlateEntryError("");
+    const plate = normalizePlate(plateInput);
+    const secretPlate = normalizePlate(state.settings.secret_plate) || "99999999";
+
+    if (!plate) {
+      setPlateEntryError("יש להזין מספר רכב.");
+      return;
+    }
+
+    if (plate === secretPlate) {
+      setPinInput("");
+      setPinErrorMsg("");
       setPinModalOpen(true);
       return;
     }
 
-    const alreadyParked = parkedVehicles.some(
-      (s) => normalizePlate(s.plate_key || s.vehicle_number) === key
-    );
-    if (alreadyParked) {
-      setEntryError("הרכב הזה כבר רשום כחונה בחניון");
+    if (plate.length < 4) {
+      setPlateEntryError("מספר רכב חייב להכיל לפחות 4 תווים.");
       return;
     }
 
-    const newSession = {
-      id: `park-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      vehicle_number: formatPlate(key),
-      plate_key: key,
-      entry_time: new Date().toISOString(),
-      exit_time: null,
-      duration_minutes: 0,
-      amount: 0,
+    if (state.activeCars.some((c) => normalizePlate(c.plate) === plate)) {
+      setPlateEntryError(`רכב ${plate} כבר רשום בחניון כעת.`);
+      return;
+    }
+
+    const now = new Date();
+    const todayKey = getLocalDateKey(now);
+    const currentTodayEntries = state.todayDateKey === todayKey ? state.todayEntries : 0;
+
+    const newCar = {
+      id: `car_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      plate,
+      entry_time: now.toISOString(),
       status: "parked",
     };
 
-    const next = [newSession, ...sessions];
-    setSessions(next);
-    writeStorageDurable(STORAGE_KEYS.sessions, next);
-    setEntryPlate("");
-    showToast(`כניסת רכב ${newSession.vehicle_number} נרשמה`);
-  }
+    setState((prev) => ({
+      ...prev,
+      activeCars: [newCar, ...prev.activeCars],
+      todayDateKey: todayKey,
+      todayEntries: currentTodayEntries + 1,
+    }));
 
-  function handleManagerUnlocked() {
+    setPlateInput("");
+    showToast(`נרשמה כניסת רכב ${plate}`);
+    if (state.settings.auto_sync && state.settings.sheets_url) {
+      syncStatePost(true);
+    }
+  };
+
+  const handlePinSubmit = (e) => {
+    e.preventDefault();
+    const expectedPin = String(state.settings.manager_pin || "1234").trim();
+    if (String(pinInput || "").trim() !== expectedPin) {
+      setPinErrorMsg("קוד PIN שגוי. נסה שוב.");
+      return;
+    }
+
+    setIsManager(true);
+    setActiveTab("pricing");
     setPinModalOpen(false);
-    setEntryPlate("");
-    setEntryError("");
-    setManagerUnlocked(true);
-    setTab("manager");
+    setPinInput("");
+    setPinErrorMsg("");
+    setPlateInput("");
+    setSettingsForm(normalizePricingSettings(state.settings));
     showToast("מצב מנהל נפתח בהצלחה");
-  }
+  };
 
-  function handleLockManager() {
-    setManagerUnlocked(false);
-    if (tab === "manager" || tab === "history") {
-      setTab("dashboard");
+  const executeVehicleExit = (carId) => {
+    const car = state.activeCars.find((c) => c.id === carId);
+    if (!car) return;
+
+    const nowIso = new Date().toISOString();
+    const calc = calculateParkingCost(car.entry_time, nowIso, state.settings);
+
+    const historyRecord = {
+      id: `hist_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      plate: car.plate,
+      entry_time: car.entry_time,
+      exit_time: nowIso,
+      amount: calc.amount,
+      estimated_loss: 0,
+      status: "completed",
+      cleanup: false,
+      dateKey: getLocalDateKey(nowIso),
+      monthKey: getLocalMonthKey(nowIso),
+      reason: "יציאה רגילה",
+    };
+
+    setState((prev) => ({
+      ...prev,
+      activeCars: prev.activeCars.filter((c) => c.id !== carId),
+      history: [historyRecord, ...prev.history],
+    }));
+
+    showToast(`יציאת רכב ${car.plate} הושלמה · חיוב ${formatCurrency(calc.amount)}`);
+    if (state.settings.auto_sync && state.settings.sheets_url) {
+      syncStatePost(true);
     }
-    showToast("אזור המנהל ננעל");
-  }
+  };
 
-  function openExitForPlate(rawPlate) {
-    setExitError("");
-    const key = normalizePlate(rawPlate);
-    if (key.length < 5) {
-      setExitError("יש להזין מספר רכב תקין");
+  const handleManualExitLookup = (e) => {
+    e.preventDefault();
+    setExitLookupFeedback("");
+    const query = normalizePlate(exitLookupInput);
+    if (!query) {
+      setExitLookupFeedback("הזן מספר רכב לאיתור.");
       return;
     }
-    const found = parkedVehicles.find((s) => normalizePlate(s.plate_key || s.vehicle_number) === key);
+    const found = state.activeCars.find((c) => normalizePlate(c.plate) === query);
     if (!found) {
-      setExitError("לא נמצא רכב חונה עם המספר הזה");
+      setExitLookupFeedback(`לא נמצא רכב חונה עם המספר ${query}.`);
       return;
     }
-    const exitTime = new Date();
-    const cost = calculateCost(found.entry_time, exitTime, settings);
-    setExitPreview({ session: found, exitTime, cost });
-  }
+    setExitLookupInput("");
+    executeVehicleExit(found.id);
+  };
 
-  function handleVehicleExit(e) {
-    e.preventDefault();
-    openExitForPlate(exitPlate);
-  }
+  const performMorningCleanup = () => {
+    if (!isManager) return;
+    const nowIso = new Date().toISOString();
+    const dateKey = getLocalDateKey(nowIso);
+    const monthKey = getLocalMonthKey(nowIso);
+    const count = state.activeCars.length;
+    let totalLoss = 0;
 
-  function confirmExitRelease() {
-    if (!exitPreview) return;
-    const { session, exitTime, cost } = exitPreview;
-    const next = sessions.map((s) =>
-      s.id === session.id
-        ? {
-            ...s,
-            exit_time: exitTime.toISOString(),
-            duration_minutes: cost.minutes,
-            amount: cost.amount,
-            status: "completed",
-          }
-        : s
-    );
-    setSessions(next);
-    writeStorageDurable(STORAGE_KEYS.sessions, next);
-    setExitPreview(null);
-    setExitPlate("");
-    showToast(`הרכב ${session.vehicle_number} שוחרר · לתשלום ${money(cost.amount)}`);
-  }
+    const cleanupRecords = state.activeCars.map((car) => {
+      const calc = calculateParkingCost(car.entry_time, nowIso, state.settings);
+      const estLoss = Math.round((Number(calc.amount) || 0) * 100) / 100;
+      totalLoss = Math.round((totalLoss + estLoss) * 100) / 100;
 
-  function handleSaveManagerSettings(e) {
-    e.preventDefault();
-    const updatedSettings = {
-      ...mgrForm,
-      lot_name: String(mgrForm.lot_name || "החניון שלי").trim(),
-      capacity: Math.max(1, Number(mgrForm.capacity) || 1),
-      free_minutes: Math.max(0, Number(mgrForm.free_minutes) || 0),
-      day_first_60: Math.max(0, Number(mgrForm.day_first_60) || 0),
-      day_per_minute: Math.max(0, Number(mgrForm.day_per_minute) || 0),
-      day_max: Math.max(0, Number(mgrForm.day_max) || 0),
-      night_first_60: Math.max(0, Number(mgrForm.night_first_60) || 0),
-      night_per_minute: Math.max(0, Number(mgrForm.night_per_minute) || 0),
-      night_max: Math.max(0, Number(mgrForm.night_max) || 0),
-      report_email: String(mgrForm.report_email || "").trim(),
-    };
-
-    const nextPlateKey = normalizePlate(secretPlateInput);
-    const plateChanged = nextPlateKey && nextPlateKey !== normalizePlate(managerAccess.secret_plate);
-    const pinChanged = Boolean(newPinInput.trim());
-
-    if (plateChanged || pinChanged) {
-      if (String(currentPinInput).trim() !== String(managerAccess.pin).trim()) {
-        showToast("יש להזין סיסמה נוכחית נכונה כדי לשנות מספר סודי או סיסמה", "error");
-        return;
-      }
-      const nextAccess = {
-        secret_plate: nextPlateKey || managerAccess.secret_plate,
-        pin: newPinInput.trim() || managerAccess.pin,
+      return {
+        id: `exc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${car.plate}`,
+        plate: car.plate,
+        entry_time: car.entry_time,
+        exit_time: nowIso,
+        cleaned_at: nowIso,
+        amount: 0,
+        estimated_loss: estLoss,
+        status: "completed",
+        cleanup: true,
+        dateKey,
+        monthKey,
+        reason: "ניקוי חניון בפתיחת משמרת",
       };
-      setManagerAccess(nextAccess);
-      writeStorageDurable(STORAGE_KEYS.manager, nextAccess);
-      setCurrentPinInput("");
-      setNewPinInput("");
+    });
+
+    setState((prev) => ({
+      ...prev,
+      activeCars: [],
+      exceptions: [...cleanupRecords, ...prev.exceptions],
+      history: [...cleanupRecords, ...prev.history],
+    }));
+
+    setCleanupModalOpen(false);
+    showToast(formatExceptionSummaryLine(count, totalLoss));
+    if (state.settings.auto_sync && state.settings.sheets_url) {
+      syncStatePost(true);
     }
+  };
 
-    setSettings(updatedSettings);
-    writeStorageDurable(STORAGE_KEYS.settings, updatedSettings);
-    showToast("ההגדרות והמחירון נשמרו בהצלחה");
-  }
+  const handleSettingsSave = (e) => {
+    e.preventDefault();
+    if (!isManager) return;
 
-  function handleSendEmailReport() {
-    if (isDailyReportSentToday) {
-      showToast("הדוח היומי כבר נשלח היום — ייפתח מחדש מחר", "error");
-      return;
+    const normalized = normalizePricingSettings({
+      ...state.settings,
+      ...settingsForm,
+      total_spots: Math.max(1, Number(settingsForm.total_spots) || 80),
+      secret_plate: normalizePlate(settingsForm.secret_plate) || "99999999",
+      manager_pin: String(settingsForm.manager_pin || "1234").trim() || "1234",
+    });
+
+    setSettingsForm(normalized);
+    setState((prev) => ({
+      ...prev,
+      settings: normalized,
+    }));
+    showToast("הגדרות החניון והמחירון נשמרו");
+  };
+
+  const seedSampleActiveCars = () => {
+    if (!isManager) return;
+    const now = Date.now();
+    const presets = [
+      { plate: "22446688", minsAgo: 130 },
+      { plate: "11223344", minsAgo: 50 },
+      { plate: "66554433", minsAgo: 9 },
+    ];
+    const additions = presets.filter(
+      (p) => !state.activeCars.some((c) => normalizePlate(c.plate) === p.plate)
+    );
+
+    setState((prev) => ({
+      ...prev,
+      activeCars: [
+        ...additions.map((p) => ({
+          id: `sample_${now}_${p.plate}`,
+          plate: p.plate,
+          entry_time: new Date(now - p.minsAgo * 60000).toISOString(),
+          status: "parked",
+        })),
+        ...prev.activeCars,
+      ],
+      todayEntries: prev.todayEntries + additions.length,
+    }));
+    showToast(`נוספו ${additions.length} רכבי דוגמה לחניון`);
+  };
+
+  const resetAllStoredState = () => {
+    if (!isManager) return;
+    const fresh = buildSeededInitialState();
+    fresh.activeCars = [];
+    fresh.history = [];
+    fresh.exceptions = [];
+    fresh.todayEntries = 0;
+    setState(fresh);
+    setSettingsForm(normalizePricingSettings(fresh.settings));
+    showToast("הנתונים המקומיים אופסו");
+  };
+
+  // ==========================================================================
+  // נתוני סימולטור, היסטוריה ודוחות
+  // ==========================================================================
+  const simulationResult = useMemo(() => {
+    const start = new Date(simEntryVal);
+    const end = new Date(simExitVal);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) {
+      return { error: "יש לבחור שעת יציאה מאוחרת משעת הכניסה." };
     }
+    return { data: calculateParkingCost(start.toISOString(), end.toISOString(), state.settings) };
+  }, [simEntryVal, simExitVal, state.settings]);
 
-    const email = String(settings.report_email || mgrForm.report_email || "").trim();
-    if (!email) {
-      showToast("לא הוגדרה כתובת אימייל לדוחות (יש להגדיר במסך מנהל)", "error");
-      return;
+  const applySimulatorPreset = (kind) => {
+    const baseDay = new Date();
+    baseDay.setHours(9, 0, 0, 0);
+
+    if (kind === "short_free") {
+      const freeM = Math.max(1, Number(state.settings.free_minutes) || 15);
+      const testMins = Math.max(1, Math.min(freeM, 10));
+      setSimEntryVal(toDateTimeLocalValue(baseDay));
+      setSimExitVal(toDateTimeLocalValue(new Date(baseDay.getTime() + testMins * 60000)));
+    } else if (kind === "day") {
+      setSimEntryVal(toDateTimeLocalValue(baseDay));
+      setSimExitVal(toDateTimeLocalValue(new Date(baseDay.getTime() + 140 * 60000)));
+    } else if (kind === "overnight") {
+      const nightStart = new Date(baseDay);
+      nightStart.setHours(21, 30, 0, 0);
+      setSimEntryVal(toDateTimeLocalValue(nightStart));
+      setSimExitVal(toDateTimeLocalValue(new Date(nightStart.getTime() + 10 * 3600000)));
+    } else if (kind === "multiday") {
+      setSimEntryVal(toDateTimeLocalValue(baseDay));
+      setSimExitVal(toDateTimeLocalValue(new Date(baseDay.getTime() + 30 * 3600000)));
     }
+  };
 
-    const liveReport = buildCalendarReports(sessions, settings, lastMonthlySentMonth);
+  const reportPayload = useMemo(() => {
+    const dateKey = state.selectedReportDate || getLocalDateKey(new Date());
+    const monthKey = state.selectedReportMonth || getLocalMonthKey(new Date());
 
-    const todayKey = getCalendarDayKey(new Date());
-    setLastDailySentDate(todayKey);
-    writeStorageDurable(STORAGE_KEYS.lastDailySentDate, todayKey);
-
-    if (liveReport.includeMonthly) {
-      setLastMonthlySentMonth(liveReport.prevMonthKey);
-      writeStorageDurable(STORAGE_KEYS.lastMonthlySentMonth, liveReport.prevMonthKey);
-    }
-
-    setLastSentReportModal({ report: liveReport, email });
-
-    const mailtoUrl = `mailto:${encodeURIComponent(email)}?subject=${encodeURIComponent(
-      liveReport.subject
-    )}&body=${encodeURIComponent(liveReport.body)}`;
-
-    try {
-      window.location.assign(mailtoUrl);
-    } catch {
-      window.location.href = mailtoUrl;
-    }
-  }
-
-  function handleResetDailyLock() {
-    setLastDailySentDate("");
-    writeStorageDurable(STORAGE_KEYS.lastDailySentDate, "");
-    showToast("נעילת הדוח היומי אופסה — ניתן לשלוח שוב היום");
-  }
-
-  function handleResetMonthlyLock() {
-    setLastMonthlySentMonth("");
-    writeStorageDurable(STORAGE_KEYS.lastMonthlySentMonth, "");
-    showToast("סטטוס הדוח החודשי אופס — הדוח החודשי יצורף לשליחה הבאה");
-  }
-
-  function handleResetAllData() {
-    const seeded = createSeedSessions(settings);
-    setSessions(seeded);
-    writeStorageDurable(STORAGE_KEYS.sessions, seeded);
-    setLastMonthlySentMonth("");
-    writeStorageDurable(STORAGE_KEYS.lastMonthlySentMonth, "");
-    setLastDailySentDate("");
-    writeStorageDurable(STORAGE_KEYS.lastDailySentDate, "");
-    showToast("נתוני הדמו ונעילות הדוחות אופסו");
-  }
-
-  function handleExportBackupJson() {
-    const payload = {
-      exportedAt: new Date().toISOString(),
-      settings,
-      managerAccess,
-      sessions,
-      lastDailySentDate,
-      lastMonthlySentMonth,
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `parking-backup-${getCalendarDayKey()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast("קובץ גיבוי JSON הורד למכשיר");
-  }
-
-  function handleImportBackupJson(e) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const parsed = JSON.parse(String(reader.result || "{}"));
-        if (parsed.settings) {
-          const mergedSettings = { ...DEFAULT_SETTINGS, ...parsed.settings };
-          setSettings(mergedSettings);
-          writeStorageDurable(STORAGE_KEYS.settings, mergedSettings);
-        }
-        if (parsed.managerAccess) {
-          const mergedMgr = { ...DEFAULT_MANAGER, ...parsed.managerAccess };
-          setManagerAccess(mergedMgr);
-          writeStorageDurable(STORAGE_KEYS.manager, mergedMgr);
-        }
-        if (Array.isArray(parsed.sessions)) {
-          setSessions(parsed.sessions);
-          writeStorageDurable(STORAGE_KEYS.sessions, parsed.sessions);
-        }
-        if (typeof parsed.lastDailySentDate === "string") {
-          setLastDailySentDate(parsed.lastDailySentDate);
-          writeStorageDurable(STORAGE_KEYS.lastDailySentDate, parsed.lastDailySentDate);
-        }
-        if (typeof parsed.lastMonthlySentMonth === "string") {
-          setLastMonthlySentMonth(parsed.lastMonthlySentMonth);
-          writeStorageDurable(STORAGE_KEYS.lastMonthlySentMonth, parsed.lastMonthlySentMonth);
-        }
-        showToast("קובץ הגיבוי והמחירון נטענו בהצלחה");
-      } catch {
-        showToast("קובץ גיבוי לא תקין", "error");
+    let dailyCount = 0;
+    let dailyLoss = 0;
+    for (const exc of state.exceptions) {
+      const key = exc.dateKey || getLocalDateKey(exc.cleaned_at || exc.exit_time || exc.entry_time);
+      if (key === dateKey) {
+        dailyCount += 1;
+        dailyLoss += Number(exc.estimated_loss) || 0;
       }
+    }
+
+    let monthlyCount = 0;
+    let monthlyLoss = 0;
+    for (const exc of state.exceptions) {
+      const key = exc.monthKey || getLocalMonthKey(exc.cleaned_at || exc.exit_time || exc.entry_time);
+      if (key === monthKey) {
+        monthlyCount += 1;
+        monthlyLoss += Number(exc.estimated_loss) || 0;
+      }
+    }
+
+    const dailyExc = {
+      dateKey,
+      count: dailyCount,
+      estimatedLoss: Math.round(dailyLoss * 100) / 100,
+      line: formatExceptionSummaryLine(dailyCount, dailyLoss),
     };
-    reader.readAsText(file);
-    e.target.value = "";
-  }
 
-  const dateHeaderLabel = new Date(nowMs).toLocaleDateString("he-IL", {
-    weekday: "long",
-    day: "numeric",
-    month: "long",
-  });
+    const monthlyExc = {
+      monthKey,
+      count: monthlyCount,
+      estimatedLoss: Math.round(monthlyLoss * 100) / 100,
+      line: formatExceptionSummaryLine(monthlyCount, monthlyLoss),
+    };
 
-  const navItems = [
-    { id: "dashboard", label: "ראשי", icon: LayoutDashboard },
-    { id: "pricing", label: "מחירון", icon: Receipt },
-    ...(managerUnlocked
-      ? [
-          { id: "history", label: "היסטוריה", icon: History },
-          { id: "manager", label: "ניהול ודוחות", icon: SlidersHorizontal },
-        ]
-      : []),
-  ];
+    const regularExits = state.history.filter((h) => !h.cleanup);
+    const dailyRevenue = regularExits
+      .filter((h) => (h.dateKey || getLocalDateKey(h.exit_time)) === dateKey)
+      .reduce((sum, h) => sum + (Number(h.amount) || 0), 0);
+    const monthlyRevenue = regularExits
+      .filter((h) => (h.monthKey || getLocalMonthKey(h.exit_time)) === monthKey)
+      .reduce((sum, h) => sum + (Number(h.amount) || 0), 0);
 
-  const filteredHistory = completedSessions.filter((s) => {
-    if (!historySearch.trim()) return true;
-    const q = normalizePlate(historySearch);
-    return normalizePlate(s.plate_key || s.vehicle_number).includes(q);
-  });
+    const text = [
+      `דוח ניהול חניון חכם — הופק ב-${formatDateTimeFull(new Date())}`,
+      `נמען: ${state.settings.report_email || "לא הוגדר"}`,
+      ``,
+      `[סיכום חריגים יומי — ${dateKey}]`,
+      dailyExc.line,
+      `הכנסות מיציאות רגילות ביום ${dateKey}: ${formatCurrency(dailyRevenue)}`,
+      ``,
+      `[סיכום חריגים חודשי — ${monthKey}]`,
+      monthlyExc.line,
+      `סה"כ הכנסות מיציאות רגילות בחודש ${monthKey}: ${formatCurrency(monthlyRevenue)}`,
+      ``,
+      `רכבים חונים כעת בחניון: ${state.activeCars.length} מתוך ${state.settings.total_spots}`,
+    ].join("\n");
 
-  const simPreview = useMemo(() => {
-    const base = new Date();
-    const entry = new Date(base.getFullYear(), base.getMonth(), base.getDate(), 17, 0, 0);
-    const exit = new Date(entry.getTime() + simDuration * 60000);
-    return calculateCost(entry, exit, settings);
-  }, [simDuration, settings]);
+    return { dateKey, monthKey, dailyExc, monthlyExc, dailyRevenue, monthlyRevenue, text };
+  }, [state]);
+
+  const downloadFile = (filename, content, mimeType) => {
+    try {
+      const blob = new Blob([content], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast(`הקובץ ${filename} הורד`);
+    } catch {
+      showToast("שגיאה בהורדת הקובץ", true);
+    }
+  };
+
+  const exportHistoryCsv = () => {
+    const header = ["id", "plate", "entry_time", "exit_time", "status", "cleanup", "amount", "estimated_loss", "reason"];
+    const rows = state.history.map((item) =>
+      header
+        .map((col) => {
+          const val = item[col] === undefined || item[col] === null ? "" : String(item[col]);
+          return `"${val.replace(/"/g, '""')}"`;
+        })
+        .join(",")
+    );
+    const csv = "\uFEFF" + [header.join(","), ...rows].join("\n");
+    downloadFile(`parking-report-${getLocalDateKey(new Date())}.csv`, csv, "text/csv;charset=utf-8;");
+  };
+
+  const exportStateJson = () => {
+    const jsonStr = JSON.stringify(
+      {
+        exportedAt: new Date().toISOString(),
+        settings: state.settings,
+        activeCars: state.activeCars,
+        history: state.history,
+        exceptions: state.exceptions,
+      },
+      null,
+      2
+    );
+    downloadFile(`parking-state-${getLocalDateKey(new Date())}.json`, jsonStr, "application/json;charset=utf-8");
+  };
+
+  const breakdownCar = useMemo(
+    () => state.activeCars.find((c) => c.id === breakdownCarId) || null,
+    [state.activeCars, breakdownCarId]
+  );
+
+  const breakdownCalc = useMemo(() => {
+    if (!breakdownCar) return null;
+    return calculateParkingCost(breakdownCar.entry_time, nowTick.toISOString(), state.settings);
+  }, [breakdownCar, nowTick, state.settings]);
+
+  const activeCount = state.activeCars.length;
+  const totalSpots = Math.max(0, Number(state.settings.total_spots) || 0);
+  const freeSpots = Math.max(0, totalSpots - activeCount);
+  const hasSheetsUrl = Boolean(String(state.settings.sheets_url || "").trim());
+
+  const filteredHistoryRows = useMemo(() => {
+    return state.history.filter((item) => {
+      if (historyFilter === "completed") return !item.cleanup;
+      if (historyFilter === "exceptions") return Boolean(item.cleanup);
+      return true;
+    });
+  }, [state.history, historyFilter]);
+
+  const mailtoHref = useMemo(() => {
+    const emailVal = String(settingsForm.report_email || state.settings.report_email || "").trim();
+    const subj = encodeURIComponent(`דוח ניהול חניון חכם (${reportPayload.dateKey})`);
+    const body = encodeURIComponent(reportPayload.text);
+    return `mailto:${encodeURIComponent(emailVal)}?subject=${subj}&body=${body}`;
+  }, [settingsForm.report_email, state.settings.report_email, reportPayload]);
 
   return (
-    <div dir="rtl" className="min-h-screen bg-[#f7f7f4] text-stone-900 selection:bg-emerald-900 selection:text-white">
-      <header className="sticky top-0 z-30 border-b border-stone-200/80 bg-[#f7f7f4]/90 backdrop-blur-md">
-        <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-2 px-4 py-3 sm:px-8">
-          <button type="button" onClick={() => setTab("dashboard")} className="flex items-center gap-2.5 text-right">
-            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-900 text-white shadow-2xs">
-              <SquareParking className="h-5 w-5" strokeWidth={1.9} />
-            </span>
-            <span className="hidden sm:block">
-              <span className="block text-sm font-bold leading-tight text-stone-900">{settings.lot_name}</span>
-              <span className="block text-[11px] leading-tight text-stone-500">מערכת ניהול חניון</span>
-            </span>
-          </button>
-
-          <nav className="flex items-center gap-1 rounded-full border border-stone-200 bg-white p-1 shadow-2xs">
-            {navItems.map(({ id, label, icon: Icon }) => {
-              const active = tab === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setTab(id)}
-                  className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition-colors sm:px-4 sm:text-[13px] ${
-                    active ? "bg-emerald-900 text-white" : "text-stone-600 hover:bg-stone-100 hover:text-stone-900"
-                  }`}
-                >
-                  <Icon className="h-4 w-4" strokeWidth={1.9} />
-                  <span>{label}</span>
-                </button>
-              );
-            })}
-          </nav>
-
-          <div className="flex items-center gap-2">
-            {managerUnlocked ? (
-              <button
-                type="button"
-                onClick={handleLockManager}
-                title="יציאה ממצב מנהל"
-                className="flex items-center gap-1.5 rounded-full border border-emerald-800/30 bg-emerald-900/10 px-3 py-1.5 text-xs font-semibold text-emerald-900 transition-colors hover:bg-emerald-900/15"
-              >
-                <ShieldCheck className="h-4 w-4" />
-                <span className="hidden sm:inline">מצב מנהל · יציאה</span>
-              </button>
-            ) : (
-              <span className="hidden rounded-full border border-stone-200 bg-white px-3 py-1 text-[11px] text-stone-500 md:inline-block">
-                מצב מפעיל
-              </span>
-            )}
+    <div dir="rtl" className="min-h-screen bg-[#f5f5f0] text-stone-900 antialiased">
+      {/* כותרת עליונה וניווט */}
+      <header className="sticky top-0 z-30 border-b border-stone-200/90 bg-[#f5f5f0]/95 backdrop-blur-md">
+        <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-800 text-white shadow-sm">
+              <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <path d="M9 17V7h4a3 3 0 0 1 0 6H9" />
+              </svg>
+            </div>
+            <div>
+              <h1 className="text-base font-extrabold leading-tight text-stone-900 sm:text-lg">ניהול חניון חכם</h1>
+              <p className="text-[11px] font-semibold text-stone-500">מערכת ניהול ודיווח חניון · סנכרון מלא מול Google Sheets</p>
+              <div className="mt-1 flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-stone-300 bg-white px-2.5 py-0.5 text-[11px] font-bold text-stone-700">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      !hasSheetsUrl
+                        ? "bg-stone-400"
+                        : state.syncStatus === "syncing"
+                        ? "animate-pulse bg-amber-500"
+                        : state.syncStatus === "connected"
+                        ? "bg-emerald-600"
+                        : "bg-amber-500"
+                    }`}
+                  />
+                  <span>
+                    {!hasSheetsUrl
+                      ? "מצב מקומי (localStorage) · Google Sheets לא מחובר"
+                      : state.syncStatus === "syncing"
+                      ? "מסנכרן מול Google Sheets..."
+                      : state.syncStatus === "connected"
+                      ? `מחובר ל-Google Sheets${state.lastSyncAt ? ` (${formatTimeShort(state.lastSyncAt)})` : ""}`
+                      : "גיבוי localStorage פעיל (Google Sheets)"}
+                  </span>
+                </span>
+                <span className="rounded-full bg-stone-200/70 px-2 py-0.5 text-[10px] font-bold text-stone-600">
+                  localStorage + Google Sheets
+                </span>
+                <span className="tabular-nums text-[11px] font-bold text-stone-500">{formatDateTimeFull(nowTick)}</span>
+              </div>
+            </div>
           </div>
+
+          <nav aria-label="ניווט ראשי" className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setActiveTab("operations")}
+              className={
+                activeTab === "operations"
+                  ? "rounded-full bg-emerald-800 px-4 py-1.5 text-xs font-extrabold text-white shadow-xs transition"
+                  : "rounded-full border border-stone-300 bg-white px-3.5 py-1.5 text-xs font-bold text-stone-700 transition hover:bg-stone-100"
+              }
+            >
+              תפעול חניון
+            </button>
+
+            {isManager && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("pricing")}
+                  className={
+                    activeTab === "pricing"
+                      ? "rounded-full bg-emerald-800 px-4 py-1.5 text-xs font-extrabold text-white shadow-xs transition"
+                      : "rounded-full border border-stone-300 bg-white px-3.5 py-1.5 text-xs font-bold text-stone-700 transition hover:bg-stone-100"
+                  }
+                >
+                  מחירון וסימולטור
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("history")}
+                  className={
+                    activeTab === "history"
+                      ? "rounded-full bg-emerald-800 px-4 py-1.5 text-xs font-extrabold text-white shadow-xs transition"
+                      : "rounded-full border border-stone-300 bg-white px-3.5 py-1.5 text-xs font-bold text-stone-700 transition hover:bg-stone-100"
+                  }
+                >
+                  היסטוריה וחריגים
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("reportSync")}
+                  className={
+                    activeTab === "reportSync"
+                      ? "rounded-full bg-emerald-800 px-4 py-1.5 text-xs font-extrabold text-white shadow-xs transition"
+                      : "rounded-full border border-stone-300 bg-white px-3.5 py-1.5 text-xs font-bold text-stone-700 transition hover:bg-stone-100"
+                  }
+                >
+                  דוח וסנכרון
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsManager(false);
+                    setActiveTab("operations");
+                    showToast("יצאת ממצב מנהל");
+                  }}
+                  className="rounded-full bg-stone-900 px-3.5 py-1.5 text-xs font-extrabold text-white transition hover:bg-stone-800"
+                >
+                  יציאה ממצב מנהל
+                </button>
+              </div>
+            )}
+          </nav>
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-6xl px-4 pb-24 pt-7 sm:px-8 sm:pt-10">
-        {tab === "dashboard" && (
-          <>
-            <div className="flex flex-wrap items-end justify-between gap-4">
-              <div className="flex flex-col gap-1">
-                <span className="text-[11px] font-semibold tracking-[0.22em] text-stone-400">סקירה יומית</span>
-                <h1 className="text-3xl font-bold tracking-tight text-stone-900 sm:text-[40px] sm:leading-[1.1]">
-                  ניהול החניון
-                </h1>
-                <p className="mt-1 text-sm text-stone-500">{dateHeaderLabel}</p>
+      {/* אזור התוכן הראשי */}
+      <main className="mx-auto w-full max-w-6xl px-4 pb-20 pt-6 sm:px-6 sm:pt-8">
+        {activeTab === "operations" && (
+          <section className="space-y-6">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div className="rounded-2xl border border-stone-200/90 bg-white p-5 shadow-2xs">
+                <span className="text-xs font-bold text-stone-500">בחניון כעת</span>
+                <p className="tabular-nums mt-2 text-3xl font-extrabold text-stone-900">{activeCount}</p>
               </div>
-
-              <div className="flex flex-col items-start gap-1.5 sm:items-end">
-                <button
-                  type="button"
-                  onClick={handleSendEmailReport}
-                  disabled={isDailyReportSentToday}
-                  className={`flex items-center gap-2.5 rounded-2xl px-5 py-3.5 text-sm font-semibold shadow-xs transition-all ${
-                    isDailyReportSentToday
-                      ? "cursor-not-allowed border border-stone-200 bg-stone-100 text-stone-400"
-                      : "bg-emerald-900 text-white hover:bg-emerald-800 active:scale-[0.99]"
-                  }`}
-                >
-                  {isDailyReportSentToday ? (
-                    <>
-                      <CheckCircle2 className="h-4 w-4 text-emerald-700" />
-                      <span>הדוח היומי כבר נשלח היום</span>
-                    </>
-                  ) : (
-                    <>
-                      <Mail className="h-4 w-4" />
-                      <span>שלח דוח יומי למייל</span>
-                    </>
-                  )}
-                </button>
-                <span className="text-[11px] text-stone-500">
-                  {isDailyReportSentToday
-                    ? "ננעל לאחר שליחה · ייפתח מחדש מחר"
-                    : `כולל דוח אתמול${calendarReport.includeMonthly ? ` + סיכום ${calendarReport.prevMonthName}` : ""}`}
-                </span>
+              <div className="rounded-2xl border border-stone-200/90 bg-white p-5 shadow-2xs">
+                <span className="text-xs font-bold text-stone-500">כניסות היום</span>
+                <p className="tabular-nums mt-2 text-3xl font-extrabold text-stone-900">
+                  {state.todayDateKey === getLocalDateKey(nowTick) ? state.todayEntries : 0}
+                </p>
+              </div>
+              <div className="rounded-2xl border border-stone-200/90 bg-white p-5 shadow-2xs">
+                <span className="text-xs font-bold text-stone-500">מקומות פנויים</span>
+                <p className="tabular-nums mt-2 text-3xl font-extrabold text-emerald-800">{freeSpots}</p>
               </div>
             </div>
 
-            <div className="mt-7 grid gap-4 md:grid-cols-2">
-              <ActionPanel
-                tone="entry"
-                icon={LogIn}
-                title="כניסת רכב"
-                subtitle="רישום רכב שנכנס לחניון עם תאריך ושעת כניסה מדויקים"
-                value={entryPlate}
-                onChange={(val) => {
-                  setEntryPlate(val);
-                  setEntryError("");
-                }}
-                onSubmit={handleVehicleEntry}
-                buttonLabel="רשום כניסה"
-                error={entryError}
-              />
-
-              <ActionPanel
-                tone="exit"
-                icon={LogOut}
-                title="יציאת רכב"
-                subtitle="חישוב עלות החנייה לפי המחירון ושחרור הרכב"
-                value={exitPlate}
-                onChange={(val) => {
-                  setExitPlate(val);
-                  setExitError("");
-                }}
-                onSubmit={handleVehicleExit}
-                buttonLabel="חשב יציאה"
-                error={exitError}
-              />
-            </div>
-
-            <div className="mt-4 grid grid-cols-3 gap-3 sm:gap-4">
-              <StatCard
-                label="בחניון כעת"
-                value={`${parkedVehicles.length} / ${settings.capacity}`}
-                hint={`תפוסה ${Math.min(100, Math.round((parkedVehicles.length / Math.max(1, settings.capacity)) * 100))}%`}
-              />
-              <StatCard label="כניסות היום" value={todayStats.todayEntries} hint="מאז חצות" />
-              <StatCard label="הכנסות היום" value={money(todayStats.todayRevenue)} hint="חניות שנסגרו" tone="accent" />
-            </div>
-
-            <section className="mt-9">
-              <div className="mb-3.5 flex items-end justify-between gap-4">
-                <div>
-                  <h2 className="text-lg font-bold text-stone-900">רכבים בחניון</h2>
-                  <p className="text-[13px] text-stone-500">מי נמצא כרגע בחניון וכמה זמן חונה</p>
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+              <div className="rounded-3xl border border-stone-200/90 bg-white p-6 shadow-2xs sm:p-7">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-lg font-extrabold text-stone-900">הכנסת רכב</h2>
+                    <p className="mt-0.5 text-xs text-stone-500">
+                      הזן מספר רכב ולחץ <strong>הכנסת רכב</strong>. הקלדת מספר רכב סודי פותחת PIN בעת שליחה.
+                    </p>
+                  </div>
+                  <span className="rounded-full bg-stone-100 px-3 py-1 text-[11px] font-bold text-stone-600">
+                    חינם עד {state.settings.free_minutes} דק׳ · יום: {formatCurrency(state.settings.day_first_hour_minute_rate)}/דק׳ · לילה: {formatCurrency(state.settings.night_first_hour_minute_rate)}/דק׳
+                  </span>
                 </div>
+
+                <form onSubmit={handleEntrySubmit} className="mt-5 space-y-3">
+                  <div>
+                    <label htmlFor="plateInput" className="block text-xs font-bold text-stone-700">מספר רכב</label>
+                    <input
+                      id="plateInput"
+                      type="text"
+                      dir="ltr"
+                      autoComplete="off"
+                      value={plateInput}
+                      onChange={(e) => {
+                        setPlateInput(e.target.value);
+                        if (plateEntryError) setPlateEntryError("");
+                      }}
+                      placeholder="הקלד מספר רכב (למשל 12345678)"
+                      className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50/80 px-4 py-3 text-center text-lg font-extrabold tracking-wider text-stone-900 outline-none transition placeholder:font-normal placeholder:tracking-normal placeholder:text-stone-400 focus:border-emerald-700 focus:bg-white focus:ring-4 focus:ring-emerald-700/10"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="w-full rounded-xl bg-emerald-800 px-5 py-3.5 text-sm font-extrabold text-white shadow-xs transition hover:bg-emerald-700 active:scale-[0.99]"
+                  >
+                    הכנסת רכב
+                  </button>
+                </form>
+                <p className="mt-2 min-h-[20px] text-xs font-bold text-red-600">{plateEntryError}</p>
               </div>
 
-              {!parkedVehicles.length ? (
-                <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-stone-300 bg-white/60 py-14 text-center">
-                  <Car className="h-7 w-7 text-stone-400" strokeWidth={1.6} />
-                  <p className="text-sm text-stone-500">אין רכבים בחניון כרגע</p>
+              <div className="rounded-3xl border border-stone-200/90 bg-white p-6 shadow-2xs sm:p-7">
+                <div>
+                  <h2 className="text-lg font-extrabold text-stone-900">יציאת רכב</h2>
+                  <p className="mt-0.5 text-xs text-stone-500">
+                    חפש מספר רכב חונה לביצוע יציאה וחישוב חיוב מיידי, או לחץ <strong>יציאה</strong> ישירות ברשימה למטה.
+                  </p>
+                </div>
+
+                <form onSubmit={handleManualExitLookup} className="mt-5 space-y-3">
+                  <div>
+                    <label htmlFor="exitLookupInput" className="block text-xs font-bold text-stone-700">מספר רכב ליציאה</label>
+                    <input
+                      id="exitLookupInput"
+                      type="text"
+                      dir="ltr"
+                      autoComplete="off"
+                      value={exitLookupInput}
+                      onChange={(e) => {
+                        setExitLookupInput(e.target.value);
+                        if (exitLookupFeedback) setExitLookupFeedback("");
+                      }}
+                      placeholder="הזן מספר רכב חונה לביצוע יציאה"
+                      className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50/80 px-4 py-3 text-center text-lg font-extrabold tracking-wider text-stone-900 outline-none transition placeholder:font-normal placeholder:tracking-normal placeholder:text-stone-400 focus:border-stone-900 focus:bg-white focus:ring-4 focus:ring-stone-900/10"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="w-full rounded-xl bg-stone-900 px-5 py-3.5 text-sm font-extrabold text-white shadow-xs transition hover:bg-stone-800 active:scale-[0.99]"
+                  >
+                    יציאת רכב
+                  </button>
+                </form>
+                <p className="mt-2 min-h-[20px] text-xs font-bold text-red-600">{exitLookupFeedback}</p>
+              </div>
+            </div>
+
+            <div className="rounded-3xl border border-stone-200/90 bg-white p-6 shadow-2xs sm:p-7">
+              <div className="mb-4">
+                <h2 className="text-lg font-extrabold text-stone-900">הרכבים בחניון</h2>
+                <p className="text-xs text-stone-500">לחץ על <strong>יציאה</strong> ליד רכב כדי להוציאו ולחייב אותו מיד</p>
+              </div>
+
+              {state.activeCars.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-stone-200 bg-stone-50/70 py-10 text-center text-sm font-semibold text-stone-500">
+                  אין כרגע רכבים חונים בחניון.
                 </div>
               ) : (
-                <div className="overflow-hidden rounded-2xl border border-stone-200 bg-white shadow-2xs">
-                  <table className="w-full border-collapse text-right">
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[660px] border-collapse text-right">
                     <thead>
-                      <tr className="bg-stone-100/80 text-[11px] font-semibold tracking-wider text-stone-500">
+                      <tr className="border-b border-stone-200 bg-stone-50 text-[11px] font-extrabold text-stone-500">
                         <th className="px-4 py-3">מספר רכב</th>
                         <th className="px-4 py-3">שעת כניסה</th>
-                        <th className="px-4 py-3">זמן חנייה</th>
-                        <th className="px-4 py-3 text-left">פעולה</th>
+                        <th className="px-4 py-3">זמן שהייה</th>
+                        <th className="px-4 py-3">חיוב משוער</th>
+                        <th className="px-4 py-3 text-left">פעולות</th>
                       </tr>
                     </thead>
-                    <tbody>
-                      {parkedVehicles.map((v) => (
-                        <tr
-                          key={v.id}
-                          className="border-t border-stone-200/70 text-sm transition-colors hover:bg-stone-50"
-                        >
-                          <td dir="ltr" className="px-4 py-3.5 text-right font-mono font-bold text-stone-900">
-                            {v.vehicle_number}
-                          </td>
-                          <td className="px-4 py-3.5 font-mono text-stone-600">{timeLabel(v.entry_time)}</td>
-                          <td className="px-4 py-3.5 font-mono text-stone-800">
-                            {durationLabel(minutesBetween(v.entry_time, nowMs))}
-                          </td>
-                          <td className="px-4 py-3 text-left">
-                            <button
-                              type="button"
-                              onClick={() => openExitForPlate(v.vehicle_number)}
-                              className="rounded-lg border border-stone-300 bg-stone-50 px-3 py-1.5 text-xs font-semibold text-stone-800 transition-colors hover:border-stone-900 hover:bg-stone-900 hover:text-white"
-                            >
-                              יציאה
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
+                    <tbody className="divide-y divide-stone-100 text-sm">
+                      {state.activeCars.map((car) => {
+                        const calc = calculateParkingCost(car.entry_time, nowTick.toISOString(), state.settings);
+                        return (
+                          <tr key={car.id} className="hover:bg-stone-50/80">
+                            <td dir="ltr" className="tabular-nums px-4 py-3.5 text-right font-extrabold text-stone-900">{car.plate}</td>
+                            <td className="tabular-nums px-4 py-3.5 text-xs font-semibold text-stone-600">{formatDateTimeFull(car.entry_time)}</td>
+                            <td className="tabular-nums px-4 py-3.5 text-xs font-bold text-stone-800">{formatDurationMinutes(calc.totalMinutes)}</td>
+                            <td className="tabular-nums px-4 py-3.5 font-extrabold text-emerald-900">{formatCurrency(calc.amount)}</td>
+                            <td className="px-4 py-3 text-left">
+                              <div className="inline-flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => executeVehicleExit(car.id)}
+                                  className="rounded-xl bg-emerald-800 px-4 py-2 text-xs font-extrabold text-white transition hover:bg-emerald-700"
+                                >
+                                  יציאה
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setBreakdownCarId(car.id)}
+                                  className="rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs font-bold text-stone-700 transition hover:bg-stone-100"
+                                >
+                                  פירוט חישוב
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
               )}
-            </section>
-          </>
+            </div>
+          </section>
         )}
 
-        {tab === "pricing" && (
-          <>
-            <div className="flex flex-col gap-1">
-              <span className="text-[11px] font-semibold tracking-[0.22em] text-stone-400">תעריפי חניון</span>
-              <h1 className="text-3xl font-bold tracking-tight text-stone-900">מחירון החניון</h1>
-              <p className="mt-1 text-sm text-stone-500">תעריפים עדכניים ומחשבון הדמיה לבדיקת עלות</p>
-            </div>
-
-            <div className="mt-7 grid gap-4 lg:grid-cols-[1.15fr_0.85fr]">
-              <div className="rounded-3xl border border-stone-200 bg-white p-6 shadow-2xs sm:p-7">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-stone-500">תעריפים פעילים</span>
-                  <span className="rounded-full bg-stone-100 px-3 py-1 text-[11px] font-medium text-stone-600">
-                    {managerUnlocked ? "ניתן לעריכה במסך ניהול ודוחות" : "לצפייה בלבד"}
-                  </span>
-                </div>
-
-                <div className="mt-4 flex items-baseline justify-between border-b border-stone-200/70 pb-3">
-                  <span className="text-xs text-stone-500">זמן חינם מהכניסה</span>
-                  <span className="font-mono text-sm font-bold text-emerald-800">{settings.free_minutes} דק׳</span>
-                </div>
-
-                {[
-                  { key: "day", title: "תעריף יום", window: `${settings.day_start}–${settings.day_end}` },
-                  { key: "night", title: "תעריף לילה", window: `${settings.day_end}–${settings.day_start}` },
-                ].map((period) => (
-                  <div key={period.key} className="mt-4 rounded-2xl border border-stone-200 bg-stone-50/70 p-4">
-                    <div className="flex items-center justify-between">
-                      <h2 className="text-sm font-bold text-stone-900">{period.title}</h2>
-                      <span className="font-mono text-xs text-stone-500">{period.window}</span>
-                    </div>
-                    <div className="mt-2.5 space-y-2 text-xs">
-                      <div className="flex justify-between border-b border-stone-200/60 pb-1.5">
-                        <span className="text-stone-500">60 דקות ראשונות</span>
-                        <span className="font-mono font-semibold text-stone-900">
-                          {money(settings[`${period.key}_first_60`])}
-                        </span>
-                      </div>
-                      <div className="flex justify-between border-b border-stone-200/60 pb-1.5">
-                        <span className="text-stone-500">כל דקה נוספת</span>
-                        <span className="font-mono font-semibold text-stone-900">
-                          {money(settings[`${period.key}_per_minute`])}
-                        </span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span className="text-stone-500">מקסימום בתקופה</span>
-                        <span className="font-mono font-semibold text-stone-900">
-                          {Number(settings[`${period.key}_max`]) > 0
-                            ? money(settings[`${period.key}_max`])
-                            : "ללא תקרה"}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-
-                <p className="mt-4 rounded-xl bg-stone-100 px-4 py-3 text-xs leading-relaxed text-stone-600">
-                  החיוב לפי דקות: 60 הדקות הראשונות בתעריף קבוע, כל דקה שלאחריהן בתעריף לדקה, ועד לתקרה של אותה
-                  תקופה. חנייה שמתפרסת על יום ולילה מחויבת בנפרד בכל תקופה.
-                </p>
-              </div>
-
-              <div className="rounded-3xl border border-stone-200 bg-white p-6 shadow-2xs sm:p-7">
-                <span className="text-[11px] font-semibold tracking-wider text-stone-400">מחשבון הדמיה</span>
-                <p className="mt-1.5 text-sm font-bold text-stone-900">
-                  כניסה ב־17:00 למשך {shortDuration(simDuration)}
-                </p>
-
-                <div className="mt-3">
-                  <input
-                    type="range"
-                    min="5"
-                    max="600"
-                    step="5"
-                    value={simDuration}
-                    onChange={(e) => setSimDuration(Number(e.target.value))}
-                    className="w-full accent-emerald-900"
-                  />
-                  <div className="mt-1 flex justify-between text-[11px] text-stone-400">
-                    <span>5 דק׳</span>
-                    <span>5 שעות</span>
-                    <span>10 שעות</span>
-                  </div>
-                </div>
-
-                <div className="mt-4">
-                  {simPreview.isFree ? (
-                    <p className="text-sm text-emerald-800">
-                      בתוך זמן החינם (עד {simPreview.freeMinutes} דק׳) — ללא חיוב
-                    </p>
-                  ) : (
-                    <CostBreakdown parts={simPreview.breakdown} />
-                  )}
-                </div>
-
-                <div className="mt-5 flex items-end justify-between rounded-2xl bg-emerald-900 px-5 py-4 text-white">
-                  <span className="text-xs font-medium opacity-85">לתשלום בסימולציה</span>
-                  <span className="font-mono text-3xl font-bold">{money(simPreview.amount)}</span>
-                </div>
-              </div>
-            </div>
-          </>
-        )}
-
-        {tab === "history" && managerUnlocked && (
-          <>
-            <div className="flex flex-wrap items-end justify-between gap-4">
-              <div>
-                <span className="text-[11px] font-semibold tracking-[0.22em] text-stone-400">ארכיון חניות</span>
-                <h1 className="text-3xl font-bold tracking-tight text-stone-900">היסטוריית חניות</h1>
-                <p className="mt-1 text-sm text-stone-500">כל החניות שהסתיימו ושולמו ({completedSessions.length})</p>
-              </div>
-              <div className="relative w-full sm:w-64">
-                <Search className="pointer-events-none absolute right-3 top-2.5 h-4 w-4 text-stone-400" />
-                <input
-                  value={historySearch}
-                  onChange={(e) => setHistorySearch(e.target.value)}
-                  placeholder="חיפוש לפי מספר רכב..."
-                  className="w-full rounded-xl border border-stone-300 bg-white py-2 pl-3 pr-9 text-sm outline-none focus:border-emerald-800"
-                />
-              </div>
-            </div>
-
-            <div className="mt-6 overflow-x-auto rounded-2xl border border-stone-200 bg-white shadow-2xs">
-              {!filteredHistory.length ? (
-                <div className="py-12 text-center text-sm text-stone-500">לא נמצאו חניות להצגה</div>
-              ) : (
-                <table className="w-full min-w-[600px] border-collapse text-right">
-                  <thead>
-                    <tr className="bg-stone-100/80 text-[11px] font-semibold tracking-wider text-stone-500">
-                      <th className="px-4 py-3">מספר רכב</th>
-                      <th className="px-4 py-3">כניסה</th>
-                      <th className="px-4 py-3">יציאה</th>
-                      <th className="px-4 py-3">משך</th>
-                      <th className="px-4 py-3">תשלום</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredHistory.map((s) => (
-                      <tr key={s.id} className="border-t border-stone-200/70 text-sm hover:bg-stone-50">
-                        <td dir="ltr" className="px-4 py-3.5 text-right font-mono font-bold text-stone-900">
-                          {s.vehicle_number}
-                        </td>
-                        <td className="px-4 py-3.5 font-mono text-stone-500">{dateTimeLabel(s.entry_time)}</td>
-                        <td className="px-4 py-3.5 font-mono text-stone-500">{dateTimeLabel(s.exit_time)}</td>
-                        <td className="px-4 py-3.5 font-mono text-stone-600">
-                          {durationLabel(s.duration_minutes)}
-                        </td>
-                        <td className="px-4 py-3.5 font-mono font-bold text-emerald-900">{money(s.amount)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          </>
-        )}
-
-        {tab === "manager" && managerUnlocked && (
-          <div className="space-y-8">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <span className="text-[11px] font-semibold tracking-[0.22em] text-emerald-800">אזור מאובטח</span>
-                <h1 className="text-3xl font-bold tracking-tight text-stone-900">ניהול מחירון ודוחות</h1>
-                <p className="mt-1 text-sm text-stone-500">
-                  הגדרות החניון, מייל לשליחת דוחות ותצוגה מקדימה של הדוחות
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleExportBackupJson}
-                  className="flex items-center gap-1.5 rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
-                >
-                  <Download className="h-4 w-4" />
-                  ייצוא גיבוי JSON
-                </button>
-                <label className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-100">
-                  <Upload className="h-4 w-4" />
-                  ייבוא גיבוי JSON
-                  <input type="file" accept="application/json" onChange={handleImportBackupJson} className="hidden" />
-                </label>
-                <button
-                  type="button"
-                  onClick={handleResetAllData}
-                  className="flex items-center gap-1.5 rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
-                >
-                  <Database className="h-4 w-4" />
-                  טען נתוני דמו
-                </button>
-                <button
-                  type="button"
-                  onClick={handleLockManager}
-                  className="flex items-center gap-1.5 rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
-                >
-                  <ShieldCheck className="h-4 w-4 text-emerald-800" />
-                  יציאה ממצב מנהל
-                </button>
-              </div>
-            </div>
-
-            <section className="rounded-3xl border border-emerald-900/20 bg-white p-6 shadow-2xs sm:p-7">
+        {isManager && activeTab === "pricing" && (
+          <section className="space-y-6">
+            <div className="rounded-3xl border border-stone-200/90 bg-white p-6 shadow-2xs sm:p-7">
               <div className="flex flex-wrap items-start justify-between gap-4 border-b border-stone-200 pb-4">
                 <div>
-                  <h2 className="flex items-center gap-2 text-lg font-bold text-stone-900">
-                    <Mail className="h-5 w-5 text-emerald-800" />
-                    תצוגה מקדימה לדוח המייל (נשלח מהמסך הראשי)
-                  </h2>
-                  <p className="mt-0.5 text-xs text-stone-500">
-                    כפתור השליחה נמצא במסך הראשי ופועל פעם אחת ביום קלנדרי עבור סיכום אתמול, ומצרף דוח חודשי כל עוד לא נשלח עבור החודש הקלנדרי הקודם.
+                  <span className="text-[11px] font-bold tracking-wider text-emerald-800">הגדרות מנהל</span>
+                  <h2 className="text-xl font-extrabold text-stone-900">מנוע תמחור יום/לילה והגדרות חניון</h2>
+                  <p className="mt-1 text-xs text-stone-500">
+                    בכל בלוק (יום או לילה): 60 דקות ראשונות לפי תעריף פתיחה, דקות נוספות לפי תעריף דקה, ומוגבל בתקרת הבלוק.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={seedSampleActiveCars}
+                    className="rounded-xl border border-emerald-700/30 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-900 transition hover:bg-emerald-100"
+                  >
+                    טען רכבי דוגמה
+                  </button>
+                  <button
+                    type="button"
+                    onClick={resetAllStoredState}
+                    className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-bold text-red-700 transition hover:bg-red-100"
+                  >
+                    אפס נתונים מקומיים
+                  </button>
+                </div>
+              </div>
+
+              <form onSubmit={handleSettingsSave} className="mt-6 space-y-6">
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                  <div>
+                    <label htmlFor="cfgTotalSpots" className="block text-xs font-bold text-stone-700">סה"כ מקומות חנייה</label>
+                    <input
+                      id="cfgTotalSpots"
+                      type="number"
+                      min="1"
+                      required
+                      value={settingsForm.total_spots}
+                      onChange={(e) => setSettingsForm((p) => ({ ...p, total_spots: e.target.value }))}
+                      className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-3.5 py-2.5 text-sm font-bold outline-none focus:border-emerald-700 focus:bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="cfgFreeMinutes" className="block text-xs font-bold text-stone-700">דקות חינם כלליות (freeMinutes)</label>
+                    <input
+                      id="cfgFreeMinutes"
+                      type="number"
+                      min="0"
+                      required
+                      value={settingsForm.freeMinutes}
+                      onChange={(e) => setSettingsForm((p) => ({ ...p, freeMinutes: e.target.value, free_minutes: e.target.value }))}
+                      className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-3.5 py-2.5 text-sm font-bold outline-none focus:border-emerald-700 focus:bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="cfgSecretPlate" className="block text-xs font-bold text-stone-700">מספר רכב סודי למנהל</label>
+                    <input
+                      id="cfgSecretPlate"
+                      type="text"
+                      dir="ltr"
+                      required
+                      value={settingsForm.secret_plate}
+                      onChange={(e) => setSettingsForm((p) => ({ ...p, secret_plate: e.target.value }))}
+                      className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-3.5 py-2.5 text-sm font-bold outline-none focus:border-emerald-700 focus:bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="cfgManagerPin" className="block text-xs font-bold text-stone-700">קוד PIN למנהל</label>
+                    <input
+                      id="cfgManagerPin"
+                      type="text"
+                      dir="ltr"
+                      required
+                      value={settingsForm.manager_pin}
+                      onChange={(e) => setSettingsForm((p) => ({ ...p, manager_pin: e.target.value }))}
+                      className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-3.5 py-2.5 text-sm font-bold outline-none focus:border-emerald-700 focus:bg-white"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid gap-4 md:grid-cols-2">
+                  <div className="rounded-2xl border border-amber-200/80 bg-amber-50/40 p-4 sm:p-5">
+                    <h3 className="text-sm font-extrabold text-amber-950">תעריף יום</h3>
+                    <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label htmlFor="cfgDayStart" className="block text-[11px] font-bold text-stone-600">שעת התחלה (HH:MM)</label>
+                        <input
+                          id="cfgDayStart"
+                          type="time"
+                          required
+                          value={settingsForm.dayStart}
+                          onChange={(e) => setSettingsForm((p) => ({ ...p, dayStart: e.target.value, day_start: e.target.value }))}
+                          className="tabular-nums mt-1 w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm font-bold"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="cfgDayEnd" className="block text-[11px] font-bold text-stone-600">שעת סיום (HH:MM)</label>
+                        <input
+                          id="cfgDayEnd"
+                          type="time"
+                          required
+                          value={settingsForm.dayEnd}
+                          onChange={(e) => setSettingsForm((p) => ({ ...p, dayEnd: e.target.value, day_end: e.target.value }))}
+                          className="tabular-nums mt-1 w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm font-bold"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="cfgDayFirstHourMinuteRate" className="block text-[11px] font-bold text-stone-600">מחיר לדקה ב-60 דקות הראשונות (₪)</label>
+                        <input
+                          id="cfgDayFirstHourMinuteRate"
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          required
+                          value={settingsForm.dayFirstHourMinuteRate}
+                          onChange={(e) => setSettingsForm((p) => ({ ...p, dayFirstHourMinuteRate: e.target.value, day_first_hour_minute_rate: e.target.value }))}
+                          className="tabular-nums mt-1 w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm font-bold"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="cfgDayNextMinuteRate" className="block text-[11px] font-bold text-stone-600">מחיר לדקה מעבר ל-60 דק׳ (₪)</label>
+                        <input
+                          id="cfgDayNextMinuteRate"
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          required
+                          value={settingsForm.dayExtraMinuteRate}
+                          onChange={(e) => setSettingsForm((p) => ({ ...p, dayExtraMinuteRate: e.target.value, day_additional_minute_rate: e.target.value }))}
+                          className="tabular-nums mt-1 w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm font-bold"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label htmlFor="cfgDayCap" className="block text-[11px] font-bold text-stone-600">מחיר מקסימלי לתעריף יום (₪, 0 = ללא תקרה)</label>
+                        <input
+                          id="cfgDayCap"
+                          type="number"
+                          min="0"
+                          step="0.5"
+                          required
+                          value={settingsForm.dayMaxCap}
+                          onChange={(e) => setSettingsForm((p) => ({ ...p, dayMaxCap: e.target.value, day_max_block_charge: e.target.value }))}
+                          className="tabular-nums mt-1 w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm font-bold"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl border border-indigo-200/80 bg-indigo-50/40 p-4 sm:p-5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-sm font-extrabold text-indigo-950">תעריף לילה</h3>
+                      <span className="tabular-nums rounded-full bg-indigo-100 px-2.5 py-0.5 text-[11px] font-bold text-indigo-950">
+                        {settingsForm.dayEnd} – {settingsForm.dayStart}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] font-semibold text-indigo-900/80">
+                      זמן הלילה נקבע אוטומטית בין שעת סיום תעריף היום לשעת תחילת תעריף היום.
+                    </p>
+                    <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label htmlFor="cfgNightFirstHourMinuteRate" className="block text-[11px] font-bold text-stone-600">עלות דקה ב-60 דק׳ הראשונות (₪)</label>
+                        <input
+                          id="cfgNightFirstHourMinuteRate"
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          required
+                          value={settingsForm.nightFirstHourMinuteRate}
+                          onChange={(e) => setSettingsForm((p) => ({ ...p, nightFirstHourMinuteRate: e.target.value, night_first_hour_minute_rate: e.target.value }))}
+                          className="tabular-nums mt-1 w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm font-bold"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="cfgNightNextMinuteRate" className="block text-[11px] font-bold text-stone-600">עלות דקה מעבר ל-60 דק׳ הראשונות (₪)</label>
+                        <input
+                          id="cfgNightNextMinuteRate"
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          required
+                          value={settingsForm.nightExtraMinuteRate}
+                          onChange={(e) => setSettingsForm((p) => ({ ...p, nightExtraMinuteRate: e.target.value, night_additional_minute_rate: e.target.value }))}
+                          className="tabular-nums mt-1 w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm font-bold"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label htmlFor="cfgNightCap" className="block text-[11px] font-bold text-stone-600">מחיר מקסימלי לתעריף לילה (₪, 0 = ללא תקרה)</label>
+                        <input
+                          id="cfgNightCap"
+                          type="number"
+                          min="0"
+                          step="0.5"
+                          required
+                          value={settingsForm.nightMaxCap}
+                          onChange={(e) => setSettingsForm((p) => ({ ...p, nightMaxCap: e.target.value, night_max_block_charge: e.target.value }))}
+                          className="tabular-nums mt-1 w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm font-bold"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-emerald-800 px-6 py-3 text-sm font-extrabold text-white shadow-xs transition hover:bg-emerald-700"
+                  >
+                    שמור הגדרות ומחירון
+                  </button>
+                </div>
+              </form>
+            </div>
+
+            <div className="rounded-3xl border border-stone-200/90 bg-white p-6 shadow-2xs sm:p-7">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200 pb-4">
+                <div>
+                  <span className="text-[11px] font-bold tracking-wider text-emerald-800">בדיקת תרחישים</span>
+                  <h2 className="text-xl font-extrabold text-stone-900">סימולטור חישוב תעריף יום/לילה</h2>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button type="button" onClick={() => applySimulatorPreset("short_free")} className="rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-extrabold text-emerald-900 hover:bg-emerald-100">
+                    חנייה קצרה חינם
+                  </button>
+                  <button type="button" onClick={() => applySimulatorPreset("day")} className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-extrabold text-amber-950 hover:bg-amber-100">
+                    חניית יום
+                  </button>
+                  <button type="button" onClick={() => applySimulatorPreset("overnight")} className="rounded-xl border border-indigo-300 bg-indigo-50 px-3 py-2 text-xs font-extrabold text-indigo-950 hover:bg-indigo-100">
+                    חניית לילה
+                  </button>
+                  <button type="button" onClick={() => applySimulatorPreset("multiday")} className="rounded-xl border border-stone-300 bg-stone-100 px-3 py-2 text-xs font-extrabold text-stone-800 hover:bg-stone-200">
+                    חנייה רב-יומית
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="simEntryInput" className="block text-xs font-bold text-stone-700">כניסה</label>
+                  <input
+                    id="simEntryInput"
+                    type="datetime-local"
+                    dir="ltr"
+                    value={simEntryVal}
+                    onChange={(e) => setSimEntryVal(e.target.value)}
+                    className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-3 py-2.5 text-xs font-bold"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="simExitInput" className="block text-xs font-bold text-stone-700">יציאה</label>
+                  <input
+                    id="simExitInput"
+                    type="datetime-local"
+                    dir="ltr"
+                    value={simExitVal}
+                    onChange={(e) => setSimExitVal(e.target.value)}
+                    className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-3 py-2.5 text-xs font-bold"
+                  />
+                </div>
+              </div>
+
+              <div className="mt-4 rounded-2xl border border-stone-200 bg-stone-50 p-4">
+                {simulationResult.error ? (
+                  <p className="text-xs font-bold text-red-600">{simulationResult.error}</p>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-stone-600">
+                        משך שהייה כולל: {formatDurationMinutes(simulationResult.data.totalMinutes)}
+                      </span>
+                      <span className="tabular-nums text-lg font-extrabold text-emerald-900">
+                        סה"כ לתשלום: {formatCurrency(simulationResult.data.amount)}
+                      </span>
+                    </div>
+                    {simulationResult.data.isFreeShortStay ? (
+                      <p className="mt-2 text-xs font-bold text-emerald-900">{simulationResult.data.note}</p>
+                    ) : (
+                      <div className="mt-3 space-y-1.5">
+                        {simulationResult.data.blocks.map((b) => (
+                          <div key={b.blockIndex} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200 bg-white px-3.5 py-2 text-xs">
+                            <span className="font-bold text-stone-800">
+                              {b.periodLabel} #{b.blockIndex} ({b.fromLabel} ← {b.toLabel}) · {b.minutes} דק׳ ({b.first60Minutes} דק׳ × {formatCurrency(b.firstHourMinuteRate)} + {b.extraMinutes} דק׳ × {formatCurrency(b.extraRatePerMinute)})
+                              {b.cap > 0 ? ` · מקס ${formatCurrency(b.cap)}` : ""}
+                            </span>
+                            <span className="tabular-nums font-extrabold text-emerald-900">{formatCurrency(b.charge)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          </section>
+        )}
+
+        {isManager && activeTab === "history" && (
+          <section className="space-y-6">
+            <div className="rounded-3xl border border-amber-300/80 bg-white p-6 shadow-2xs sm:p-7">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <span className="text-[11px] font-bold tracking-wider text-amber-800">ניקוי בוקר / איפוס חניון</span>
+                  <h2 className="text-xl font-extrabold text-stone-900">ניקוי חניון ותיעוד חריגים</h2>
+                  <p className="mt-1 text-xs text-stone-500">
+                    סוגר את כל הרכבים החונים כעת עם חיוב 0 ₪ ומתעד כל רכב כחריג עם ההפסד הכספי המשוער בעת הניקוי.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCleanupModalOpen(true)}
+                  className="rounded-xl bg-amber-700 px-5 py-3 text-sm font-extrabold text-white shadow-xs transition hover:bg-amber-800 active:scale-[0.99]"
+                >
+                  ניקוי חניון
+                </button>
+              </div>
+
+              <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-4">
+                  <span className="block text-[11px] font-extrabold text-amber-900">סיכום חריגים יומי ({reportPayload.dateKey})</span>
+                  <p className="tabular-nums mt-1 text-xs font-extrabold text-stone-900">{reportPayload.dailyExc.line}</p>
+                </div>
+                <div className="rounded-2xl border border-stone-200 bg-stone-50 p-4">
+                  <span className="block text-[11px] font-extrabold text-stone-700">סיכום חריגים חודשי ({reportPayload.monthKey})</span>
+                  <p className="tabular-nums mt-1 text-xs font-extrabold text-stone-900">{reportPayload.monthlyExc.line}</p>
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-3xl border border-stone-200/90 bg-white p-6 shadow-2xs sm:p-7">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-extrabold text-stone-900">יומן יציאות וחריגים</h2>
+                  <p className="text-xs text-stone-500">
+                    סה"כ רשומות: {state.history.length} · חריגים: {state.exceptions.length} · מוצגות: {filteredHistoryRows.length}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-stone-200 bg-stone-50 p-1">
+                  <button
+                    type="button"
+                    onClick={() => setHistoryFilter("all")}
+                    className={
+                      historyFilter === "all"
+                        ? "rounded-lg bg-emerald-800 px-3 py-1.5 text-xs font-extrabold text-white"
+                        : "rounded-lg px-3 py-1.5 text-xs font-bold text-stone-700 hover:bg-stone-200/70"
+                    }
+                  >
+                    הכל
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHistoryFilter("completed")}
+                    className={
+                      historyFilter === "completed"
+                        ? "rounded-lg bg-emerald-800 px-3 py-1.5 text-xs font-extrabold text-white"
+                        : "rounded-lg px-3 py-1.5 text-xs font-bold text-stone-700 hover:bg-stone-200/70"
+                    }
+                  >
+                    יציאות רגילות
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHistoryFilter("exceptions")}
+                    className={
+                      historyFilter === "exceptions"
+                        ? "rounded-lg bg-emerald-800 px-3 py-1.5 text-xs font-extrabold text-white"
+                        : "rounded-lg px-3 py-1.5 text-xs font-bold text-stone-700 hover:bg-stone-200/70"
+                    }
+                  >
+                    חריגים
+                  </button>
+                </div>
+              </div>
+
+              {filteredHistoryRows.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-stone-200 bg-stone-50/70 py-10 text-center text-sm font-semibold text-stone-500">
+                  אין רשומות להצגה בסינון זה.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[680px] border-collapse text-right">
+                    <thead>
+                      <tr className="border-b border-stone-200 bg-stone-50 text-[11px] font-extrabold text-stone-500">
+                        <th className="px-4 py-3">מספר רכב</th>
+                        <th className="px-4 py-3">כניסה</th>
+                        <th className="px-4 py-3">יציאה / ניקוי</th>
+                        <th className="px-4 py-3">סוג</th>
+                        <th className="px-4 py-3">תשלום</th>
+                        <th className="px-4 py-3">הפסד משוער</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-100 text-sm">
+                      {filteredHistoryRows.map((row) => {
+                        const isExc = Boolean(row.cleanup);
+                        return (
+                          <tr key={row.id} className="hover:bg-stone-50/80">
+                            <td dir="ltr" className="tabular-nums px-4 py-3.5 text-right font-extrabold text-stone-900">{row.plate}</td>
+                            <td className="tabular-nums px-4 py-3.5 text-xs font-semibold text-stone-600">{formatDateTimeFull(row.entry_time)}</td>
+                            <td className="tabular-nums px-4 py-3.5 text-xs font-semibold text-stone-600">{formatDateTimeFull(row.cleaned_at || row.exit_time)}</td>
+                            <td className="px-4 py-3.5">
+                              {isExc ? (
+                                <span className="inline-block rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-extrabold text-amber-900">
+                                  חריג · ניקוי חניון
+                                </span>
+                              ) : (
+                                <span className="inline-block rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-extrabold text-emerald-900">
+                                  יציאה רגילה
+                                </span>
+                              )}
+                            </td>
+                            <td className={`tabular-nums px-4 py-3.5 font-extrabold ${isExc ? "text-stone-700" : "text-emerald-900"}`}>
+                              {formatCurrency(row.amount)}
+                            </td>
+                            <td className={`tabular-nums px-4 py-3.5 font-extrabold ${isExc ? "text-amber-800" : "text-stone-400"}`}>
+                              {isExc ? formatCurrency(row.estimated_loss) : "—"}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+
+        {isManager && activeTab === "reportSync" && (
+          <section className="space-y-6">
+            <div className="rounded-3xl border border-stone-200/90 bg-white p-6 shadow-2xs sm:p-7">
+              <div className="flex flex-wrap items-start justify-between gap-4 border-b border-stone-200 pb-4">
+                <div>
+                  <span className="text-[11px] font-bold tracking-wider text-emerald-800">דוחות והחלטות משמרות</span>
+                  <h2 className="text-xl font-extrabold text-stone-900">סיכום חריגים יומי וחודשי והפקת דוח</h2>
+                  <p className="mt-1 text-xs text-stone-500">
+                    בחר יום וחודש לבחינת היקף החריגים והפסד משוער, או הפק דוח מלא להעתקה, מייל או ייצוא.
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={handleResetDailyLock}
-                    className="rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs font-medium text-stone-700 hover:bg-stone-100"
+                    onClick={() => copyTextToClipboard(reportPayload.text)}
+                    className="rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-xs font-extrabold text-stone-800 hover:bg-stone-100"
                   >
-                    אפס נעילה יומית
+                    העתק דוח
                   </button>
                   <button
                     type="button"
-                    onClick={handleResetMonthlyLock}
-                    className="rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs font-medium text-stone-700 hover:bg-stone-100"
+                    onClick={exportHistoryCsv}
+                    className="rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-xs font-extrabold text-stone-800 hover:bg-stone-100"
                   >
-                    אפס סטטוס דוח חודשי
+                    ייצוא CSV
                   </button>
+                  <button
+                    type="button"
+                    onClick={exportStateJson}
+                    className="rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-xs font-extrabold text-stone-800 hover:bg-stone-100"
+                  >
+                    ייצוא JSON
+                  </button>
+                  <a
+                    href={mailtoHref}
+                    className="inline-flex items-center rounded-xl bg-emerald-800 px-4 py-2.5 text-xs font-extrabold text-white hover:bg-emerald-700"
+                  >
+                    שליחה במייל
+                  </a>
                 </div>
               </div>
 
-              <div className="mt-5 grid gap-4 md:grid-cols-2">
-                <div className="rounded-2xl border border-stone-200 bg-stone-50/70 p-4">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-stone-800">דוח יומי — היום הקלנדרי הקודם</span>
-                    <Calendar className="h-4 w-4 text-stone-400" />
-                  </div>
-                  <p className="mt-0.5 text-xs text-stone-500">{calendarReport.yesterdayLabel}</p>
-                  <div className="mt-3 grid grid-cols-3 gap-2 text-center">
-                    <div className="rounded-xl bg-white p-2.5 shadow-2xs">
-                      <span className="block text-[10px] text-stone-400">הכנסות</span>
-                      <span className="mt-0.5 block font-mono text-base font-bold text-emerald-900">
-                        {money(calendarReport.dailyMetrics.revenue)}
-                      </span>
-                    </div>
-                    <div className="rounded-xl bg-white p-2.5 shadow-2xs">
-                      <span className="block text-[10px] text-stone-400">יציאות</span>
-                      <span className="mt-0.5 block font-mono text-base font-bold text-stone-900">
-                        {calendarReport.dailyMetrics.completedCount}
-                      </span>
-                    </div>
-                    <div className="rounded-xl bg-white p-2.5 shadow-2xs">
-                      <span className="block text-[10px] text-stone-400">תפוסה ממוצעת</span>
-                      <span className="mt-0.5 block font-mono text-base font-bold text-stone-900">
-                        {calendarReport.dailyMetrics.avgOccupancyPct}%
-                      </span>
-                    </div>
-                  </div>
+              <div className="mt-4 grid gap-4 sm:grid-cols-3">
+                <div>
+                  <label htmlFor="reportDatePicker" className="block text-xs font-bold text-stone-700">יום לסיכום יומי</label>
+                  <input
+                    id="reportDatePicker"
+                    type="date"
+                    dir="ltr"
+                    value={state.selectedReportDate}
+                    onChange={(e) => setState((prev) => ({ ...prev, selectedReportDate: e.target.value || getLocalDateKey(new Date()) }))}
+                    className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-3 py-2 text-xs font-bold"
+                  />
                 </div>
+                <div>
+                  <label htmlFor="reportMonthPicker" className="block text-xs font-bold text-stone-700">חודש לסיכום חודשי</label>
+                  <input
+                    id="reportMonthPicker"
+                    type="month"
+                    dir="ltr"
+                    value={state.selectedReportMonth}
+                    onChange={(e) => setState((prev) => ({ ...prev, selectedReportMonth: e.target.value || getLocalMonthKey(new Date()) }))}
+                    className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-3 py-2 text-xs font-bold"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="cfgReportEmail" className="block text-xs font-bold text-stone-700">כתובת מייל יעד לדוח</label>
+                  <input
+                    id="cfgReportEmail"
+                    type="email"
+                    dir="ltr"
+                    value={settingsForm.report_email}
+                    onChange={(e) => setSettingsForm((p) => ({ ...p, report_email: e.target.value }))}
+                    className="mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-3 py-2 text-xs font-bold"
+                  />
+                </div>
+              </div>
 
-                <div
-                  className={`rounded-2xl border p-4 ${
-                    calendarReport.includeMonthly
-                      ? "border-emerald-800/30 bg-emerald-900/5"
-                      : "border-stone-200 bg-stone-50/40 opacity-75"
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-stone-800">
-                      דוח חודשי — {calendarReport.prevMonthName}
-                    </span>
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                        calendarReport.includeMonthly ? "bg-emerald-900 text-white" : "bg-stone-200 text-stone-600"
-                      }`}
-                    >
-                      {calendarReport.includeMonthly ? "יצורף למייל כעת" : "כבר נשלח עבור חודש זה"}
-                    </span>
-                  </div>
-                  <p className="mt-0.5 text-xs text-stone-500">מצורף אוטומטית כל עוד טרם נשלח עבור החודש הקודם</p>
-                  <div className="mt-3 grid grid-cols-3 gap-2 text-center">
-                    <div className="rounded-xl bg-white p-2.5 shadow-2xs">
-                      <span className="block text-[10px] text-stone-400">הכנסות חודש</span>
-                      <span className="mt-0.5 block font-mono text-base font-bold text-emerald-900">
-                        {money(calendarReport.monthlyMetrics.revenue)}
-                      </span>
-                    </div>
-                    <div className="rounded-xl bg-white p-2.5 shadow-2xs">
-                      <span className="block text-[10px] text-stone-400">סה״כ חניות</span>
-                      <span className="mt-0.5 block font-mono text-base font-bold text-stone-900">
-                        {calendarReport.monthlyMetrics.completedCount}
-                      </span>
-                    </div>
-                    <div className="rounded-xl bg-white p-2.5 shadow-2xs">
-                      <span className="block text-[10px] text-stone-400">תפוסה ממוצעת</span>
-                      <span className="mt-0.5 block font-mono text-base font-bold text-stone-900">
-                        {calendarReport.monthlyMetrics.avgOccupancyPct}%
-                      </span>
-                    </div>
-                  </div>
+              <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-4">
+                  <span className="block text-[11px] font-extrabold text-amber-900">חריגים יומי ({reportPayload.dateKey})</span>
+                  <p className="tabular-nums mt-1.5 text-xs font-extrabold text-stone-900">{reportPayload.dailyExc.line}</p>
+                </div>
+                <div className="rounded-2xl border border-stone-200 bg-stone-50 p-4">
+                  <span className="block text-[11px] font-extrabold text-stone-700">חריגים חודשי ({reportPayload.monthKey})</span>
+                  <p className="tabular-nums mt-1.5 text-xs font-extrabold text-stone-900">{reportPayload.monthlyExc.line}</p>
                 </div>
               </div>
 
               <div className="mt-4">
-                <span className="text-[11px] font-semibold text-stone-500">תצוגה מקדימה של תוכן המייל:</span>
-                <pre className="mt-1.5 max-h-48 overflow-y-auto whitespace-pre-wrap rounded-2xl border border-stone-200 bg-stone-50 p-4 font-sans text-xs leading-relaxed text-stone-800">
-                  {calendarReport.body}
-                </pre>
+                <label htmlFor="reportTextBox" className="block text-xs font-bold text-stone-600">נוסח הדוח המלא</label>
+                <textarea
+                  id="reportTextBox"
+                  rows="10"
+                  readOnly
+                  value={reportPayload.text}
+                  className="mt-1.5 w-full rounded-2xl border border-stone-200 bg-stone-50 p-4 text-xs leading-relaxed text-stone-800 outline-none"
+                />
               </div>
-            </section>
+            </div>
 
-            <form
-              onSubmit={handleSaveManagerSettings}
-              className="rounded-3xl border border-stone-200 bg-white p-6 shadow-2xs sm:p-7"
-            >
-              <h2 className="text-lg font-bold text-stone-900">הגדרות מערכת ומחירון</h2>
-              <p className="mt-0.5 text-xs text-stone-500">כל שינוי נשמר מקומית ונכנס לתוקף מיידית</p>
+            <div className="rounded-3xl border border-stone-200/90 bg-white p-6 shadow-2xs sm:p-7">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-stone-200 pb-4">
+                <div>
+                  <span className="text-[11px] font-bold tracking-wider text-emerald-800">סנכרון ענן</span>
+                  <h2 className="text-xl font-extrabold text-stone-900">סנכרון Google Sheets (GET & POST syncState)</h2>
+                  <p className="mt-1 text-xs text-stone-500">
+                    חבר כתובת Google Apps Script Web App וסיסמת גישה ושמור מצב מלא מול הגיליון עם גיבוי מקומי אוטומטי.
+                  </p>
+                </div>
 
-              <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                <div>
-                  <label className="block text-xs font-semibold text-stone-600">שם החניון</label>
-                  <input
-                    value={mgrForm.lot_name}
-                    onChange={(e) => setMgrForm({ ...mgrForm, lot_name: e.target.value })}
-                    className="mt-1.5 w-full rounded-xl border border-stone-300 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-800"
-                  />
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => testSheetsConnectionGet({ fromSave: false })}
+                    className="rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-extrabold text-stone-800 hover:bg-stone-100"
+                  >
+                    בדוק חיבור (GET)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => syncStatePost(false)}
+                    className="rounded-xl bg-emerald-800 px-4 py-2.5 text-xs font-extrabold text-white hover:bg-emerald-700"
+                  >
+                    סנכרן כעת (POST syncState)
+                  </button>
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-stone-600">מספר מקומות בחניון</label>
+              </div>
+
+              <div className="mt-4 grid gap-3 sm:grid-cols-12 sm:items-end">
+                <div className="sm:col-span-6">
+                  <label htmlFor="cfgSheetsUrl" className="block text-xs font-bold text-stone-700">כתובת Google Apps Script Web App URL</label>
                   <input
-                    type="number"
-                    min="1"
-                    value={mgrForm.capacity}
-                    onChange={(e) => setMgrForm({ ...mgrForm, capacity: e.target.value })}
-                    className="mt-1.5 w-full rounded-xl border border-stone-300 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-800"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-stone-600">זמן חינם (דקות)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    value={mgrForm.free_minutes}
-                    onChange={(e) => setMgrForm({ ...mgrForm, free_minutes: e.target.value })}
-                    className="mt-1.5 w-full rounded-xl border border-stone-300 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-800"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-stone-600">כתובת מייל לדוחות</label>
-                  <input
-                    type="email"
+                    id="cfgSheetsUrl"
+                    type="url"
                     dir="ltr"
-                    placeholder="owner@parking.co.il"
-                    value={mgrForm.report_email || ""}
-                    onChange={(e) => setMgrForm({ ...mgrForm, report_email: e.target.value })}
-                    className="mt-1.5 w-full rounded-xl border border-stone-300 px-3.5 py-2.5 text-sm outline-none focus:border-emerald-800"
+                    value={settingsForm.sheets_url}
+                    onChange={(e) => setSettingsForm((p) => ({ ...p, sheets_url: e.target.value }))}
+                    placeholder="https://script.google.com/macros/s/.../exec"
+                    className="mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-3.5 py-2.5 text-xs font-bold outline-none focus:border-emerald-700 focus:bg-white"
                   />
                 </div>
-              </div>
-
-              <div className="mt-6 grid gap-4 md:grid-cols-2">
-                <div className="rounded-2xl border border-stone-200 bg-stone-50/70 p-4">
-                  <h3 className="text-sm font-bold text-stone-900">תעריף יום</h3>
-                  <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
-                    <div>
-                      <label className="block text-[11px] text-stone-500">שעת התחלה</label>
-                      <input
-                        type="time"
-                        value={mgrForm.day_start}
-                        onChange={(e) => setMgrForm({ ...mgrForm, day_start: e.target.value })}
-                        className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-2 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-stone-500">שעת סיום</label>
-                      <input
-                        type="time"
-                        value={mgrForm.day_end}
-                        onChange={(e) => setMgrForm({ ...mgrForm, day_end: e.target.value })}
-                        className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-2 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-stone-500">60 דק׳ ראשונות (₪)</label>
-                      <input
-                        type="number"
-                        step="0.5"
-                        value={mgrForm.day_first_60}
-                        onChange={(e) => setMgrForm({ ...mgrForm, day_first_60: e.target.value })}
-                        className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-2 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-stone-500">כל דקה נוספת (₪)</label>
-                      <input
-                        type="number"
-                        step="0.05"
-                        value={mgrForm.day_per_minute}
-                        onChange={(e) => setMgrForm({ ...mgrForm, day_per_minute: e.target.value })}
-                        className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-2 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-stone-500">תקרת יום (₪)</label>
-                      <input
-                        type="number"
-                        step="1"
-                        value={mgrForm.day_max}
-                        onChange={(e) => setMgrForm({ ...mgrForm, day_max: e.target.value })}
-                        className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-2 text-xs"
-                      />
-                    </div>
-                  </div>
+                <div className="sm:col-span-3">
+                  <label htmlFor="cfgSheetsPassword" className="block text-xs font-bold text-stone-700">סיסמת גישה ל-Google Sheets</label>
+                  <input
+                    id="cfgSheetsPassword"
+                    type="password"
+                    dir="ltr"
+                    autoComplete="off"
+                    value={settingsForm.sheets_password}
+                    onChange={(e) => setSettingsForm((p) => ({ ...p, sheets_password: e.target.value }))}
+                    placeholder="הזן סיסמת סקריפט"
+                    className="mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-3.5 py-2.5 text-xs font-bold outline-none focus:border-emerald-700 focus:bg-white"
+                  />
                 </div>
-
-                <div className="rounded-2xl border border-stone-200 bg-stone-50/70 p-4">
-                  <h3 className="text-sm font-bold text-stone-900">
-                    תעריף לילה ({mgrForm.day_end}–{mgrForm.day_start})
-                  </h3>
-                  <div className="mt-3 grid grid-cols-3 gap-3">
-                    <div>
-                      <label className="block text-[11px] text-stone-500">60 דק׳ ראשונות (₪)</label>
-                      <input
-                        type="number"
-                        step="0.5"
-                        value={mgrForm.night_first_60}
-                        onChange={(e) => setMgrForm({ ...mgrForm, night_first_60: e.target.value })}
-                        className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-2 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-stone-500">כל דקה נוספת (₪)</label>
-                      <input
-                        type="number"
-                        step="0.05"
-                        value={mgrForm.night_per_minute}
-                        onChange={(e) => setMgrForm({ ...mgrForm, night_per_minute: e.target.value })}
-                        className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-2 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-stone-500">תקרת לילה (₪)</label>
-                      <input
-                        type="number"
-                        step="1"
-                        value={mgrForm.night_max}
-                        onChange={(e) => setMgrForm({ ...mgrForm, night_max: e.target.value })}
-                        className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-2 text-xs"
-                      />
-                    </div>
-                  </div>
+                <div className="flex flex-wrap items-center gap-2 sm:col-span-3 sm:justify-end">
+                  <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-stone-200 bg-stone-50 px-3 py-2.5 text-xs font-bold text-stone-800">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(settingsForm.auto_sync)}
+                      onChange={(e) => setSettingsForm((p) => ({ ...p, auto_sync: e.target.checked }))}
+                      className="h-4 w-4 rounded accent-emerald-800"
+                    />
+                    <span>סנכרון אוטומטי</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={saveSheetsConnectionConfig}
+                    className="rounded-xl bg-stone-900 px-4 py-2.5 text-xs font-extrabold text-white hover:bg-stone-800"
+                  >
+                    שמור חיבור
+                  </button>
                 </div>
               </div>
 
-              <div className="mt-6 rounded-2xl border border-stone-200 p-4">
-                <h3 className="text-sm font-bold text-stone-900">אבטחת גישת מנהל</h3>
-                <p className="mt-0.5 text-xs text-stone-500">
-                  לשינוי מספר הרכב הסודי או הסיסמה, הזן תחילה את הסיסמה הנוכחית
-                </p>
-                <div className="mt-3 grid gap-4 sm:grid-cols-3">
-                  <div>
-                    <label className="block text-xs font-medium text-stone-600">מספר רכב סודי למנהל</label>
-                    <input
-                      dir="ltr"
-                      value={secretPlateInput}
-                      onChange={(e) => setSecretPlateInput(e.target.value)}
-                      className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 font-mono text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-stone-600">סיסמה נוכחית</label>
-                    <input
-                      type="password"
-                      value={currentPinInput}
-                      onChange={(e) => setCurrentPinInput(e.target.value)}
-                      placeholder="נדרש לשינוי"
-                      className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-stone-600">סיסמה חדשה</label>
-                    <input
-                      type="password"
-                      value={newPinInput}
-                      onChange={(e) => setNewPinInput(e.target.value)}
-                      placeholder="השאר ריק ללא שינוי"
-                      className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 text-sm"
-                    />
-                  </div>
-                </div>
-              </div>
+              <pre className="tabular-nums mt-4 max-h-60 overflow-y-auto whitespace-pre-wrap rounded-2xl border border-stone-200 bg-stone-950 p-4 text-xs leading-relaxed text-emerald-300">
+                {sheetsLogs.join("\n")}
+              </pre>
+            </div>
+          </section>
+        )}
+      </main>
 
-              <div className="mt-6 flex justify-end">
+      {/* חלונית אימות קוד PIN למנהל */}
+      {pinModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
+          <div className="w-full max-w-sm rounded-3xl border border-stone-200 bg-white p-6 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <span className="rounded-xl bg-emerald-50 px-3 py-1 text-xs font-extrabold text-emerald-900">אימות מנהל</span>
+              <button
+                type="button"
+                onClick={() => setPinModalOpen(false)}
+                className="rounded-lg p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700"
+              >
+                ✕
+              </button>
+            </div>
+            <h2 className="mt-3 text-lg font-extrabold text-stone-900">הזן קוד PIN למנהל</h2>
+            <p className="mt-1 text-xs text-stone-500">זוהה מספר רכב ניהולי. הזן קוד PIN כדי להיכנס לאזור המנהל.</p>
+
+            <form onSubmit={handlePinSubmit} className="mt-4 space-y-3">
+              <div>
+                <label htmlFor="pinInput" className="block text-xs font-bold text-stone-700">קוד PIN</label>
+                <input
+                  id="pinInput"
+                  type="password"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  autoFocus
+                  value={pinInput}
+                  onChange={(e) => {
+                    setPinInput(e.target.value);
+                    if (pinErrorMsg) setPinErrorMsg("");
+                  }}
+                  placeholder="••••"
+                  className="tabular-nums mt-1.5 w-full rounded-xl border border-stone-300 bg-stone-50 px-4 py-3 text-center text-xl font-extrabold tracking-[0.35em] text-stone-900 outline-none focus:border-emerald-700 focus:bg-white"
+                />
+              </div>
+              <p className="min-h-[18px] text-xs font-bold text-red-600">{pinErrorMsg}</p>
+              <div className="flex items-center gap-2 pt-1">
+                <button type="submit" className="flex-1 rounded-xl bg-emerald-800 px-4 py-3 text-sm font-extrabold text-white transition hover:bg-emerald-700">
+                  אשר כניסה
+                </button>
                 <button
-                  type="submit"
-                  className="flex items-center gap-2 rounded-xl bg-stone-900 px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-stone-800"
+                  type="button"
+                  onClick={() => setPinModalOpen(false)}
+                  className="rounded-xl border border-stone-300 bg-white px-4 py-3 text-sm font-bold text-stone-700 transition hover:bg-stone-100"
                 >
-                  <Save className="h-4 w-4" />
-                  שמור הגדרות ומחירון
+                  ביטול
                 </button>
               </div>
             </form>
           </div>
-        )}
-      </main>
+        </div>
+      )}
 
-      <ExitDialog preview={exitPreview} onClose={() => setExitPreview(null)} onConfirm={confirmExitRelease} />
+      {/* חלונית פירוט חישוב חיוב */}
+      {breakdownCar && breakdownCalc && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
+          <div className="w-full max-w-lg rounded-3xl border border-stone-200 bg-white p-6 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-stone-200 pb-3">
+              <div>
+                <h2 className="text-lg font-extrabold text-stone-900">פירוט חישוב חיוב</h2>
+                <p className="text-xs text-stone-500">
+                  רכב {breakdownCar.plate} · כניסה: {formatDateTimeFull(breakdownCar.entry_time)} · משך: {formatDurationMinutes(breakdownCalc.totalMinutes)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBreakdownCarId(null)}
+                className="rounded-lg p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700"
+              >
+                ✕
+              </button>
+            </div>
 
-      <ManagerUnlockDialog
-        open={pinModalOpen}
-        onClose={() => setPinModalOpen(false)}
-        expectedPin={managerAccess.pin}
-        onSuccess={handleManagerUnlocked}
-      />
+            <div className="mt-4 max-h-72 space-y-2 overflow-y-auto text-xs">
+              {breakdownCalc.isFreeShortStay ? (
+                <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 font-bold text-emerald-900">
+                  {breakdownCalc.note}.
+                </div>
+              ) : (
+                breakdownCalc.blocks.map((blk) => (
+                  <div key={blk.blockIndex} className="flex items-center justify-between rounded-2xl border border-stone-200/80 bg-stone-50/75 px-4 py-3">
+                    <div>
+                      <span className="font-extrabold text-stone-900">{blk.periodLabel} #{blk.blockIndex}</span>
+                      <p className="mt-0.5 text-[11px] text-stone-500">
+                        {blk.fromLabel} ← {blk.toLabel} · {blk.minutes} דק׳ ({blk.first60Minutes} דק׳ × {formatCurrency(blk.firstHourMinuteRate)} + {blk.extraMinutes} דק׳ × {formatCurrency(blk.extraRatePerMinute)})
+                        {blk.cap > 0 ? ` · מקס ${formatCurrency(blk.cap)}${blk.capped ? " (מוגבל במקסימום)" : ""}` : ""}
+                      </p>
+                    </div>
+                    <div className="text-left">
+                      <span className="tabular-nums text-sm font-extrabold text-emerald-900">{formatCurrency(blk.charge)}</span>
+                      <p className="tabular-nums text-[10px] font-bold text-stone-400">מצטבר: {formatCurrency(blk.cumulativeAmount)}</p>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
 
-      <SentReportPreviewModal
-        reportData={lastSentReportModal?.report}
-        email={lastSentReportModal?.email}
-        onClose={() => setLastSentReportModal(null)}
-        onCopy={() => {
-          if (lastSentReportModal?.report?.body) {
-            navigator.clipboard?.writeText(lastSentReportModal.report.body);
-            showToast("תוכן הדוח הועתק ללוח");
-          }
-        }}
-      />
+            <div className="mt-4 flex items-center justify-between rounded-2xl bg-emerald-900 px-5 py-3.5 text-white">
+              <span className="text-xs font-bold text-emerald-100">סה"כ חיוב משוער כעת</span>
+              <span className="tabular-nums text-2xl font-extrabold">{formatCurrency(breakdownCalc.amount)}</span>
+            </div>
 
-      {toastMsg && (
-        <div className="fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full bg-stone-900 px-5 py-3 text-xs font-semibold text-white shadow-xl sm:text-sm">
-          {toastMsg.type === "error" ? (
-            <AlertCircle className="h-4 w-4 text-red-400" />
-          ) : (
-            <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-          )}
-          <span>{toastMsg.text}</span>
+            <div className="mt-4 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setBreakdownCarId(null)}
+                className="rounded-xl bg-stone-900 px-5 py-2.5 text-xs font-extrabold text-white hover:bg-stone-800"
+              >
+                סגור
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* חלונית אישור ניקוי חניון */}
+      {cleanupModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
+          <div className="w-full max-w-md rounded-3xl border border-stone-200 bg-white p-6 shadow-2xl">
+            <span className="rounded-xl bg-amber-100 px-3 py-1 text-xs font-extrabold text-amber-900">ניקוי חניון</span>
+            <h2 className="mt-3 text-lg font-extrabold text-stone-900">לבצע ניקוי חניון ואיפוס לחיוב 0 ₪?</h2>
+            <p className="mt-2 text-xs leading-relaxed text-stone-600">
+              {state.activeCars.length === 0
+                ? "אין רכבים חונים כעת בחניון. אישור יבצע ניקוי של 0 רכבים."
+                : `ייסגרו ${state.activeCars.length} רכבים חונים עם חיוב 0 ₪ ויישמרו כחריגים. הפסד כספי מוערך כעת: ${formatCurrency(
+                    state.activeCars.reduce(
+                      (acc, car) => acc + calculateParkingCost(car.entry_time, nowTick.toISOString(), state.settings).amount,
+                      0
+                    )
+                  )}.`}
+            </p>
+
+            <div className="mt-5 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={performMorningCleanup}
+                className="flex-1 rounded-xl bg-amber-700 px-4 py-3 text-xs font-extrabold text-white transition hover:bg-amber-800"
+              >
+                אשר ניקוי חניון
+              </button>
+              <button
+                type="button"
+                onClick={() => setCleanupModalOpen(false)}
+                className="rounded-xl border border-stone-300 bg-white px-4 py-3 text-xs font-bold text-stone-700 hover:bg-stone-100"
+              >
+                ביטול
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* חיווי הודעות צף */}
+      {toast.visible && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2.5 rounded-full bg-stone-900 px-5 py-3 text-xs font-bold text-white shadow-xl sm:text-sm"
+        >
+          <span className={`h-2.5 w-2.5 rounded-full ${toast.isError ? "bg-red-400" : "bg-emerald-400"}`} />
+          <span>{toast.message}</span>
         </div>
       )}
     </div>
