@@ -422,9 +422,9 @@ export default function ParkingApp() {
   // ==========================================================================
   // סנכרון דו-כיווני מול Google Sheets (GET למשיכה + POST לעדכון)
   // ==========================================================================
-  const pullCloudStateGet = async (silent = false) => {
-    const url = String(state.settings.sheets_url || "").trim();
-    const password = String(state.settings.sheets_password || "").trim();
+  const pullCloudStateGet = async (silent = false, overrideCredentials = null) => {
+    const url = String(overrideCredentials?.sheets_url ?? state.settings.sheets_url ?? "").trim();
+    const password = String(overrideCredentials?.sheets_password ?? state.settings.sheets_password ?? "").trim();
     if (!url) {
       if (!silent) showToast("לא הוגדרה כתובת Google Sheets", true);
       return false;
@@ -2134,17 +2134,19 @@ export default function ParkingApp() {
                   <button
                     type="button"
                     onClick={async () => {
+                      const cleanUrl = String(settingsDraft.sheets_url || "").trim();
+                      const cleanPass = String(settingsDraft.sheets_password || "").trim();
                       const nextSettings = {
                         ...state.settings,
-                        sheets_url: String(settingsDraft.sheets_url || "").trim(),
-                        sheets_password: String(settingsDraft.sheets_password || "").trim(),
+                        sheets_url: cleanUrl,
+                        sheets_password: cleanPass,
                       };
                       setState((prev) => ({ ...prev, settings: nextSettings }));
-                      if (!nextSettings.sheets_url) {
+                      if (!cleanUrl) {
                         showToast("החיבור נכשל — לא הוזנה כתובת URL", true);
                         return;
                       }
-                      await pullCloudStateGet(false);
+                      await pullCloudStateGet(false, { sheets_url: cleanUrl, sheets_password: cleanPass });
                     }}
                     className="w-full rounded-xl bg-stone-900 px-4 py-2 text-xs font-extrabold text-white hover:bg-stone-800"
                   >
